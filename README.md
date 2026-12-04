@@ -1,5 +1,7 @@
 # RecGen
 
+A big thanks to Neon and Astra6.2
+
 An open PyTorch implementation of PHOTON hierarchical autoregressive generation and a converter for pretrained causal Transformers. Start with the [interactive architecture diagram](docs/photon_flow.html), the [design notes](DESIGN.md), or the [original PHOTON paper](https://arxiv.org/abs/2512.20687).
 
 ## How it works

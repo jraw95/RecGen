@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "photon-converter"
+name = "racgen"
 version = "0.1.0"
-description = "Open PyTorch implementation of Fujitsu PHOTON (arXiv:2512.20687) + Transformer-to-PHOTON converter, distillation trainer, and long-context benchmark runtime"
+description = "Open PyTorch implementation of hierarchical generation (arXiv:2512.20687) + Transformer-to-Racgen converter, distillation trainer, and long-context benchmark runtime"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

@@ -16,10 +16,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from photon.config import LoRAConfig, PhotonConfig
-from photon.convert import ConversionSpec, convert_from_hf_causal_lm
-from photon.distill import MemoryWatchdog
-from photon.model import PhotonModel
+from racgen.config import LoRAConfig, RacgenConfig
+from racgen.convert import ConversionSpec, convert_from_hf_causal_lm
+from racgen.distill import MemoryWatchdog
+from racgen.model import RacgenModel
 from run_r9700_poc import acquire_r9700_lock
 
 
@@ -58,7 +58,7 @@ def _eval_offset_nlls(logits: torch.Tensor, targets: torch.Tensor, B: int, eval_
 def main() -> None:
     parser = argparse.ArgumentParser(description="Teacher boundary-state injection diagnostic")
     parser.add_argument("--teacher-id", default="Qwen/Qwen3-1.7B")
-    parser.add_argument("--run-dir", default=None, help="Optional existing PHOTON run dir with photon_bf16.pt")
+    parser.add_argument("--run-dir", default=None, help="Optional existing RACGEN run dir with racgen_bf16.pt")
     parser.add_argument("--wikitext-dir", default="data/wikitext-2-raw")
     parser.add_argument("--window-size", type=int, default=512)
     parser.add_argument("--num-windows", type=int, default=8)
@@ -80,9 +80,9 @@ def main() -> None:
 
         if args.run_dir is not None:
             rdir = Path(args.run_dir)
-            cfg = PhotonConfig.load_json(rdir / "photon_config.json")
-            student = PhotonModel(cfg)
-            sd = torch.load(rdir / "photon_bf16.pt", map_location="cpu", weights_only=False)
+            cfg = RacgenConfig.load_json(rdir / "racgen_config.json")
+            student = RacgenModel(cfg)
+            sd = torch.load(rdir / "racgen_bf16.pt", map_location="cpu", weights_only=False)
             student.load_state_dict(sd, strict=True)
             student.to(device=device, dtype=torch.bfloat16)
             report_map = json.loads((rdir / "conversion_report.json").read_text())["layer_mapping"]
@@ -91,7 +91,7 @@ def main() -> None:
             spec = ConversionSpec(
                 chunk_sizes=(4,),
                 lora=LoRAConfig(enabled=False),
-                grounded_l1_recgen=True,
+                grounded_l1_racgen=True,
                 boundary_biased_chunker=True,
             )
             student, report = convert_from_hf_causal_lm(teacher, spec)
@@ -123,7 +123,7 @@ def main() -> None:
         end_idx = torch.arange(B - 1, num_blocks * B, B, device=device)
         t_bnd = t_bnd_full.index_select(1, end_idx)  # (W, num_blocks, D)
 
-        # Stock reference shifted to match PHOTON indexing (position k predicts ids[:, k]).
+        # Stock reference shifted to match RACGEN indexing (position k predicts ids[:, k]).
         stock_logits_aligned = torch.cat([t_logits[:, :1, :], t_logits[:, :-1, :]], dim=1)
         stock_metrics = _eval_offset_nlls(stock_logits_aligned, ids, B, eval_start=B)
 

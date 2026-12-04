@@ -1,4 +1,4 @@
-"""Memory-safe multi-stage distillation trainer for Transformer -> PHOTON conversion."""
+"""Memory-safe multi-stage distillation trainer for Transformer -> RACGEN conversion."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from photon.model import PhotonModel, VanillaCausalLM, cosine_distance_loss
-from photon.teacher_cache import CachedTeacherBatch
-from photon.tiled_loss import tiled_linear_ce_bucket_kd, tiled_linear_dense_ce_kd
+from racgen.model import RacgenModel, VanillaCausalLM, cosine_distance_loss
+from racgen.teacher_cache import CachedTeacherBatch
+from racgen.tiled_loss import tiled_linear_ce_bucket_kd, tiled_linear_dense_ce_kd
 
 
 class MemoryGuardError(RuntimeError):
@@ -160,7 +160,7 @@ class MemoryWatchdog:
 
 @dataclass
 class DistillConfig:
-    """Hyperparameters for 3-stage PHOTON distillation (online or offline top-K cached)."""
+    """Hyperparameters for 3-stage RACGEN distillation (online or offline top-K cached)."""
 
     max_steps: int = 100
     lr: float = 3e-4
@@ -190,10 +190,10 @@ class DistillConfig:
     local_lr: float | None = None
     freeze_locals_in_stage1: bool = False
 
-    # 3-stage schedule fractions: Stage 1 (bridges), Stage 2 (joint LoRA), Stage 3 (RecGen rollout)
+    # 3-stage schedule fractions: Stage 1 (bridges), Stage 2 (joint LoRA), Stage 3 (Racgen rollout)
     stage1_fraction: float = 0.2
     stage2_fraction: float = 0.6
-    recgen_prefix_blocks: int = 1
+    racgen_prefix_blocks: int = 1
 
     # Memory efficiency
     precision: Literal["fp32", "bf16"] = "fp32"
@@ -204,7 +204,7 @@ class DistillConfig:
     checkpoint_dir: str | None = None
     save_every: int = 0
     metrics_jsonl_path: str | None = None
-    detach_recgen_state: bool = True
+    detach_racgen_state: bool = True
 
     def __post_init__(self) -> None:
         if self.max_steps < 1:
@@ -368,8 +368,8 @@ def _atomic_torch_save(payload: Any, path: Path) -> None:
     os.replace(tmp, path)
 
 
-class PhotonDistillationTrainer:
-    """Memory-safe, resumable 3-stage distillation trainer for PHOTON.
+class RacgenDistillationTrainer:
+    """Memory-safe, resumable 3-stage distillation trainer for RACGEN.
 
     Supports both:
       - Online teacher distillation (with tiled linear dense CE+KL and single-layer boundary hooks).
@@ -378,7 +378,7 @@ class PhotonDistillationTrainer:
 
     def __init__(
         self,
-        student: PhotonModel,
+        student: RacgenModel,
         teacher: nn.Module | None,
         config: DistillConfig,
         device: torch.device | str = "cpu",
@@ -511,7 +511,7 @@ class PhotonDistillationTrainer:
         return groups
 
     def _stage_for_step(self, step: int) -> tuple[int, float]:
-        """Return (stage_id in {1,2,3}, recgen_prob in [0, 1])."""
+        """Return (stage_id in {1,2,3}, racgen_prob in [0, 1])."""
         s1_end = int(self.config.max_steps * self.config.stage1_fraction)
         s2_end = int(self.config.max_steps * (self.config.stage1_fraction + self.config.stage2_fraction))
         if step < s1_end:
@@ -621,7 +621,7 @@ class PhotonDistillationTrainer:
             rng_state["cuda"] = torch.cuda.get_rng_state(self.device)
         payload = {
             "global_step": self.global_step,
-            "photon_config": self.student.config.to_dict(),
+            "racgen_config": self.student.config.to_dict(),
             "distill_config": asdict(self.config),
             "model_state_dict": self.student.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
@@ -657,7 +657,7 @@ class PhotonDistillationTrainer:
         except TypeError:
             payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
 
-        saved_cfg = payload.get("photon_config")
+        saved_cfg = payload.get("racgen_config")
         if saved_cfg is not None:
             cur_cfg = self.student.config.to_dict()
             for key in ("vocab_size", "chunk_sizes", "encoder_embed_dim", "decoder_embed_dim", "backbone_mode"):
@@ -697,7 +697,7 @@ class PhotonDistillationTrainer:
     def _compute_microbatch_losses(
         self,
         batch: torch.Tensor | CachedTeacherBatch,
-        recgen_prob: float,
+        racgen_prob: float,
     ) -> dict[str, torch.Tensor]:
         cfg = self.config
         is_cached = isinstance(batch, CachedTeacherBatch)
@@ -733,10 +733,10 @@ class PhotonDistillationTrainer:
                 return_states=False,
                 return_logits=(not use_tiled),
                 return_boundary_state=need_boundary,
-                use_recgen_rollout=False,
-                recgen_prob=recgen_prob,
-                recgen_prefix_blocks=cfg.recgen_prefix_blocks,
-                detach_recgen_state=cfg.detach_recgen_state,
+                use_racgen_rollout=False,
+                racgen_prob=racgen_prob,
+                racgen_prefix_blocks=cfg.racgen_prefix_blocks,
+                detach_racgen_state=cfg.detach_racgen_state,
             )
             assert s_out.recursive_loss is not None
 
@@ -858,7 +858,7 @@ class PhotonDistillationTrainer:
             if self.global_step % max(1, self.config.watchdog_interval) == 0:
                 self.watchdog.check(phase="step", device=self.device)
 
-            stage, recgen_prob = self._stage_for_step(self.global_step)
+            stage, racgen_prob = self._stage_for_step(self.global_step)
             self._apply_stage_freezing(stage)
             base_lr = self._lr_for_step(self.global_step)
             for pg in self.optimizer.param_groups:
@@ -873,7 +873,7 @@ class PhotonDistillationTrainer:
 
             for _ in range(self.config.grad_accum_steps):
                 batch = next(batch_iter)
-                losses = self._compute_microbatch_losses(batch, recgen_prob=recgen_prob)
+                losses = self._compute_microbatch_losses(batch, racgen_prob=racgen_prob)
                 total_loss = losses["total_loss"]
                 if not torch.isfinite(total_loss).all():
                     raise RuntimeError(
@@ -914,7 +914,7 @@ class PhotonDistillationTrainer:
             record: dict[str, float | int | str] = {
                 "step": self.global_step,
                 "stage": stage,
-                "recgen_prob": round(recgen_prob, 4),
+                "racgen_prob": round(racgen_prob, 4),
                 "lr": base_lr,
                 **accum_metrics,
             }

@@ -11,32 +11,32 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from photon.cache import HFHybridCacheAdapter, LayerKVCache
-from photon.config import LoRAConfig, PhotonConfig, TransformerBlockConfig
-from photon.convert import (
+from racgen.cache import HFHybridCacheAdapter, LayerKVCache
+from racgen.config import LoRAConfig, RacgenConfig, TransformerBlockConfig
+from racgen.convert import (
     ConversionSpec,
     HFHybridBackboneWrapper,
     _copy_hf_final_norm,
     convert_from_hf_causal_lm,
     convert_from_toy_transformer,
 )
-from photon.distill import (
+from racgen.distill import (
     DistillConfig,
     MemoryWatchdog,
-    PhotonDistillationTrainer,
+    RacgenDistillationTrainer,
     compute_boundary_matching_loss,
     compute_distillation_losses,
 )
-from photon.eval_harness import bootstrap_paired_excess_nll, evaluate_paired_perplexity, recgen_fork_test
-from photon.layers import CausalTransformerStack, RMSNorm, RotaryEmbedding
-from photon.model import PhotonModel, VanillaCausalLM
-from photon.teacher_cache import (
+from racgen.eval_harness import bootstrap_paired_excess_nll, evaluate_paired_perplexity, racgen_fork_test
+from racgen.layers import CausalTransformerStack, RMSNorm, RotaryEmbedding
+from racgen.model import RacgenModel, VanillaCausalLM
+from racgen.teacher_cache import (
     CachedTeacherBatchIterator,
     build_memmap_corpus,
     build_teacher_cache,
     compute_teacher_topk_and_tail,
 )
-from photon.tiled_loss import tiled_linear_ce_bucket_kd, tiled_linear_dense_ce_kd
+from racgen.tiled_loss import tiled_linear_ce_bucket_kd, tiled_linear_dense_ce_kd
 
 
 class _DummyTokenizer:
@@ -111,9 +111,9 @@ class TestP1FixesAndTier12(unittest.TestCase):
     def test_p1_detached_stage3_trains_feedback_and_chunker(self) -> None:
         torch.manual_seed(772)
         for chunk_sizes in ((4,), (2, 2)):
-            cfg = PhotonConfig.toy(vocab_size=32, hidden_size=24, intermediate_size=48, chunk_sizes=chunk_sizes)
+            cfg = RacgenConfig.toy(vocab_size=32, hidden_size=24, intermediate_size=48, chunk_sizes=chunk_sizes)
             cfg.use_token_feedback = True
-            model = PhotonModel(cfg)
+            model = RacgenModel(cfg)
             model.train()
             opt = torch.optim.SGD(model.parameters(), lr=0.1)
 
@@ -124,9 +124,9 @@ class TestP1FixesAndTier12(unittest.TestCase):
                 ids,
                 labels=ids,
                 return_states=False,
-                use_recgen_rollout=True,
-                recgen_prefix_blocks=1,
-                detach_recgen_state=True,
+                use_racgen_rollout=True,
+                racgen_prefix_blocks=1,
+                detach_racgen_state=True,
             )
             assert out.total_loss is not None
             out.total_loss.backward()
@@ -143,17 +143,17 @@ class TestP1FixesAndTier12(unittest.TestCase):
 
     def test_p1_detached_stage3_full_prefix_no_crash(self) -> None:
         torch.manual_seed(773)
-        cfg = PhotonConfig.toy(vocab_size=32, hidden_size=24, intermediate_size=48, chunk_sizes=(4,))
-        model = PhotonModel(cfg)
+        cfg = RacgenConfig.toy(vocab_size=32, hidden_size=24, intermediate_size=48, chunk_sizes=(4,))
+        model = RacgenModel(cfg)
         for seq_len, prefixes in ((15, (0, 3, 4, 5)), (4, (0, 1, 2))):
             ids = torch.randint(0, 32, (2, seq_len))
             for pref in prefixes:
                 out = model(
                     ids,
                     labels=ids,
-                    use_recgen_rollout=True,
-                    recgen_prefix_blocks=pref,
-                    detach_recgen_state=True,
+                    use_racgen_rollout=True,
+                    racgen_prefix_blocks=pref,
+                    detach_racgen_state=True,
                 )
                 assert out.logits is not None and out.total_loss is not None
                 self.assertEqual(out.logits.shape, (2, seq_len, 32))
@@ -161,12 +161,12 @@ class TestP1FixesAndTier12(unittest.TestCase):
 
     def test_p1_resumable_generation_partial_block_matches_uninterrupted(self) -> None:
         torch.manual_seed(774)
-        cfg = PhotonConfig.toy(vocab_size=32, hidden_size=24, intermediate_size=48, chunk_sizes=(4,))
-        model = PhotonModel(cfg)
+        cfg = RacgenConfig.toy(vocab_size=32, hidden_size=24, intermediate_size=48, chunk_sizes=(4,))
+        model = RacgenModel(cfg)
         model.eval()
         prompt = torch.randint(0, 32, (1, 5))  # P=5, B=4 -> trailing=1
 
-        for mode in ("recgen", "hiergen"):
+        for mode in ("racgen", "hiergen"):
             full_ids, _ = model.generate(prompt, max_new_tokens=9, mode=mode, temperature=0.0)
             part1, state = model.generate(prompt, max_new_tokens=1, mode=mode, temperature=0.0)
             self.assertEqual(part1.shape, (1, 6))
@@ -183,20 +183,20 @@ class TestP1FixesAndTier12(unittest.TestCase):
 
     def test_p1_eos_truncates_and_tracks_per_row_completion(self) -> None:
         torch.manual_seed(775)
-        cfg = PhotonConfig.toy(vocab_size=16, hidden_size=24, intermediate_size=48, chunk_sizes=(4,))
-        model = PhotonModel(cfg)
+        cfg = RacgenConfig.toy(vocab_size=16, hidden_size=24, intermediate_size=48, chunk_sizes=(4,))
+        model = RacgenModel(cfg)
         with torch.no_grad():
             model.lm_head.weight.zero_()
         model.eval()
 
         # Greedy argmax is always 0 == eos_token_id -> must return ONLY 1 new token, not 4!
         prompt = torch.ones((1, 4), dtype=torch.long)
-        out_ids, state = model.generate(prompt, max_new_tokens=12, mode="recgen", eos_token_id=0)
+        out_ids, state = model.generate(prompt, max_new_tokens=12, mode="racgen", eos_token_id=0)
         self.assertEqual(out_ids.shape, (1, 5))
         self.assertEqual(int(out_ids[0, -1].item()), 0)
         self.assertEqual(state.total_tokens_seen, 4)
 
-        streamed = [chunk for chunk, _ in model.stream_generate(prompt, max_new_tokens=12, mode="recgen", eos_token_id=0)]
+        streamed = [chunk for chunk, _ in model.stream_generate(prompt, max_new_tokens=12, mode="racgen", eos_token_id=0)]
         self.assertEqual(sum(c.shape[1] for c in streamed), 1)
 
         # VanillaCausalLM staggered EOS on batch=2
@@ -210,8 +210,8 @@ class TestP1FixesAndTier12(unittest.TestCase):
 
     def test_p1_all_ignored_ce_and_length_one_backward(self) -> None:
         torch.manual_seed(776)
-        cfg = PhotonConfig.toy(vocab_size=32, hidden_size=24, intermediate_size=48, chunk_sizes=(4,))
-        model = PhotonModel(cfg)
+        cfg = RacgenConfig.toy(vocab_size=32, hidden_size=24, intermediate_size=48, chunk_sizes=(4,))
+        model = RacgenModel(cfg)
         model.train()
 
         # Case 1: all labels == -100
@@ -372,7 +372,7 @@ class TestP1FixesAndTier12(unittest.TestCase):
             encoder_layers=(4,),
             decoder_layers=(2,),
             lora=LoRAConfig(enabled=True, rank=4, alpha=8.0),
-            grounded_l1_recgen=True,
+            grounded_l1_racgen=True,
             boundary_biased_chunker=True,
             unfreeze_top_norm=True,
         )
@@ -393,12 +393,12 @@ class TestP1FixesAndTier12(unittest.TestCase):
         self.assertIsNotNone(student.encoders[-1].norm.weight.grad)  # type: ignore[union-attr]
         self.assertIsNotNone(student.chunkers[0].proj.weight.grad)  # type: ignore[union-attr]
 
-        # Grounded L=1 RecGen == HierGen (0 drift!) AND passes G1 fork test!
+        # Grounded L=1 Racgen == HierGen (0 drift!) AND passes G1 fork test!
         student.eval()
         h_eval = evaluate_paired_perplexity(student, ids[0], mode="hiergen", window_size=16, prefix_tokens=4)
-        r_eval = evaluate_paired_perplexity(student, ids[0], mode="recgen", window_size=16, prefix_tokens=4)
+        r_eval = evaluate_paired_perplexity(student, ids[0], mode="racgen", window_size=16, prefix_tokens=4)
         self.assertAlmostEqual(h_eval["mean_nll"], r_eval["mean_nll"], places=5)
-        fork = recgen_fork_test(
+        fork = racgen_fork_test(
             student,
             prompt_ids=ids[:1, :4],
             block_a=torch.tensor([[1, 2, 3, 4]]),
@@ -521,7 +521,7 @@ class TestP1FixesAndTier12(unittest.TestCase):
             encoder_layers=(3,),
             decoder_layers=(1,),
             lora=LoRAConfig(enabled=True, rank=4, alpha=8.0),
-            grounded_l1_recgen=True,
+            grounded_l1_racgen=True,
             boundary_biased_chunker=True,
         )
         student, report = convert_from_toy_transformer(teacher, spec)
@@ -529,7 +529,7 @@ class TestP1FixesAndTier12(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
             wt_file = tmp_p / "tiny.raw"
-            wt_file.write_text((" = Article =\n" + ("hello world photon test sequence " * 25) + "\n") * 8, encoding="utf-8")
+            wt_file.write_text((" = Article =\n" + ("hello world racgen test sequence " * 25) + "\n") * 8, encoding="utf-8")
 
             cmeta = build_memmap_corpus(
                 output_dir=tmp_p / "corpus",
@@ -589,7 +589,7 @@ class TestP1FixesAndTier12(unittest.TestCase):
             )
             wd = MemoryWatchdog(min_start_ram_gib=0.05, min_runtime_ram_gib=0.05)
             # Notice: teacher=None! Zero teacher weights during offline cached training!
-            trainer = PhotonDistillationTrainer(student=student, teacher=None, config=dcfg, device="cpu", watchdog=wd)
+            trainer = RacgenDistillationTrainer(student=student, teacher=None, config=dcfg, device="cpu", watchdog=wd)
             it = CachedTeacherBatchIterator(tmp_p / "cache", batch_size=2, shuffle=True, seed=7)
             hist = trainer.train(it)
             self.assertEqual(len(hist), 40)
@@ -599,7 +599,7 @@ class TestP1FixesAndTier12(unittest.TestCase):
 
             # Verify atomic checkpoint & cursor resume!
             it2 = CachedTeacherBatchIterator(tmp_p / "cache", batch_size=2, shuffle=True, seed=7)
-            trainer2 = PhotonDistillationTrainer(student=student, teacher=None, config=dcfg, device="cpu", watchdog=wd)
+            trainer2 = RacgenDistillationTrainer(student=student, teacher=None, config=dcfg, device="cpu", watchdog=wd)
             step_loaded = trainer2.load_checkpoint(tmp_p / "ckpts" / "latest.pt", batch_iterator=it2)
             self.assertEqual(step_loaded, 40)
             self.assertEqual(it2.cursor, it.cursor)
@@ -607,7 +607,7 @@ class TestP1FixesAndTier12(unittest.TestCase):
             # Verify paired eval + bootstrap CI
             eval_ids = torch.randint(0, 32, (1, 64))
             ev_t = evaluate_paired_perplexity(teacher, eval_ids, mode="vanilla", window_size=16, prefix_tokens=4)
-            ev_s = evaluate_paired_perplexity(student, eval_ids, mode="recgen", window_size=16, prefix_tokens=4)
+            ev_s = evaluate_paired_perplexity(student, eval_ids, mode="racgen", window_size=16, prefix_tokens=4)
             boot = bootstrap_paired_excess_nll(ev_s, ev_t, num_resamples=200)
             self.assertIn("ci95_high", boot)
 

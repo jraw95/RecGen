@@ -1,4 +1,4 @@
-"""Paired perplexity evaluation harness, bootstrap CIs, and RecGen fork test."""
+"""Paired perplexity evaluation harness, bootstrap CIs, and Racgen fork test."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from photon.model import PhotonModel, VanillaCausalLM
+from racgen.model import RacgenModel, VanillaCausalLM
 
 
 def _token_ids_sha256(token_ids: torch.Tensor) -> str:
@@ -23,15 +23,15 @@ def _token_ids_sha256(token_ids: torch.Tensor) -> str:
 def evaluate_paired_perplexity(
     model: nn.Module,
     token_ids: torch.Tensor,
-    mode: Literal["stock_hf", "vanilla", "hiergen", "recgen"],
+    mode: Literal["stock_hf", "vanilla", "hiergen", "racgen"],
     window_size: int = 512,
     prefix_tokens: int = 32,
 ) -> dict[str, Any]:
-    """Evaluate Stock, HierGen, or RecGen on the EXACT same windows and post-prefix targets.
+    """Evaluate Stock, HierGen, or Racgen on the EXACT same windows and post-prefix targets.
 
     In every window `chunk = token_ids[:, start : end]`:
       - Targets scored are `chunk[:, eval_start:]` where `eval_start = max(1, prefix_tokens)`.
-      - For `recgen`, `prefix_tokens` must be a multiple of `model.meta_block_size` (e.g., 32
+      - For `racgen`, `prefix_tokens` must be a multiple of `model.meta_block_size` (e.g., 32
         is compatible with B=4, 8, 16, 32).
       - Partial final windows with at least 1 valid post-prefix target are ALWAYS scored.
       - Raises ValueError if zero targets are scored (never returns fake PPL=1.0).
@@ -44,13 +44,13 @@ def evaluate_paired_perplexity(
         raise ValueError(f"prefix_tokens ({prefix_tokens}) must be in [0, window_size={window_size})")
 
     eval_start = max(1, int(prefix_tokens))
-    if mode == "recgen":
-        if not isinstance(model, PhotonModel):
-            raise TypeError("mode='recgen' requires a PhotonModel")
+    if mode == "racgen":
+        if not isinstance(model, RacgenModel):
+            raise TypeError("mode='racgen' requires a RacgenModel")
         B = model.meta_block_size
         if prefix_tokens % B != 0:
             raise ValueError(
-                f"prefix_tokens ({prefix_tokens}) must be divisible by meta_block_size ({B}) for paired RecGen eval"
+                f"prefix_tokens ({prefix_tokens}) must be divisible by meta_block_size ({B}) for paired Racgen eval"
             )
         prefix_blocks = prefix_tokens // B
     else:
@@ -75,19 +75,19 @@ def evaluate_paired_perplexity(
             out_v = model(chunk, use_cache=False)
             logits = out_v["logits"][:, eval_start - 1 : -1, :].float()
         elif mode == "hiergen":
-            assert isinstance(model, PhotonModel)
+            assert isinstance(model, RacgenModel)
             out_p = model(chunk, labels=None, return_states=False)
             assert out_p.logits is not None
             logits = out_p.logits[:, eval_start:, :].float()
-        elif mode == "recgen":
-            assert isinstance(model, PhotonModel)
+        elif mode == "racgen":
+            assert isinstance(model, RacgenModel)
             out_p = model(
                 chunk,
                 labels=None,
                 return_states=False,
-                use_recgen_rollout=True,
-                recgen_prefix_blocks=prefix_blocks,
-                detach_recgen_state=False,
+                use_racgen_rollout=True,
+                racgen_prefix_blocks=prefix_blocks,
+                detach_racgen_state=False,
             )
             assert out_p.logits is not None
             logits = out_p.logits[:, eval_start:, :].float()
@@ -164,14 +164,14 @@ def bootstrap_paired_excess_nll(
 
 
 @torch.no_grad()
-def recgen_fork_test(
-    model: PhotonModel,
+def racgen_fork_test(
+    model: RacgenModel,
     prompt_ids: torch.Tensor,
     block_a: torch.Tensor,
     block_b: torch.Tensor,
     probe_next_block: torch.Tensor | None = None,
 ) -> dict[str, float | bool]:
-    """Decisive G1 fork test: verify two differing emitted blocks change next-block RecGen logits."""
+    """Decisive G1 fork test: verify two differing emitted blocks change next-block Racgen logits."""
     model.eval()
     B = model.meta_block_size
     if block_a.shape[1] != B or block_b.shape[1] != B:
@@ -179,15 +179,15 @@ def recgen_fork_test(
     if probe_next_block is None:
         probe_next_block = block_a
 
-    st_a = model.prefill(prompt_ids, mode="recgen")
-    st_b = model.prefill(prompt_ids, mode="recgen")
+    st_a = model.prefill(prompt_ids, mode="racgen")
+    st_b = model.prefill(prompt_ids, mode="racgen")
 
-    model.decode_meta_block_recgen(st_a, forced_tokens=block_a)
-    model.decode_meta_block_recgen(st_b, forced_tokens=block_b)
+    model.decode_meta_block_racgen(st_a, forced_tokens=block_a)
+    model.decode_meta_block_racgen(st_b, forced_tokens=block_b)
 
     top_diff = float((st_a.current_top_state - st_b.current_top_state).abs().max().item())
-    _, logits_a, _ = model.decode_meta_block_recgen(st_a, forced_tokens=probe_next_block)
-    _, logits_b, _ = model.decode_meta_block_recgen(st_b, forced_tokens=probe_next_block)
+    _, logits_a, _ = model.decode_meta_block_racgen(st_a, forced_tokens=probe_next_block)
+    _, logits_b, _ = model.decode_meta_block_racgen(st_b, forced_tokens=probe_next_block)
     logit_diff = float((logits_a - logits_b).abs().max().item())
     return {
         "top_state_max_diff": top_diff,

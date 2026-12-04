@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R9700 PHOTON PoC runner: HF Transformer -> PHOTON conversion, distillation, paired eval & benchmark.
+"""R9700 RACGEN PoC runner: HF Transformer -> RACGEN conversion, distillation, paired eval & benchmark.
 
 SAFETY:
   - Acquires exclusive non-blocking flock on `/tmp/r9700-gpu-serial.lock` FIRST.
@@ -30,24 +30,24 @@ import torch.nn.functional as F
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from photon.bench import (
+from racgen.bench import (
     BenchRow,
     analytical_kv_scaling_table,
-    benchmark_photon,
+    benchmark_racgen,
     evaluate_perplexity,
     format_markdown_table,
 )
-from photon.cache import _unique_tensors_nbytes
-from photon.config import LoRAConfig, TransformerBlockConfig
-from photon.convert import ConversionSpec, convert_from_hf_causal_lm, inspect_hf_model
-from photon.distill import (
+from racgen.cache import _unique_tensors_nbytes
+from racgen.config import LoRAConfig, TransformerBlockConfig
+from racgen.convert import ConversionSpec, convert_from_hf_causal_lm, inspect_hf_model
+from racgen.distill import (
     DistillConfig,
     MemoryWatchdog,
-    PhotonDistillationTrainer,
+    RacgenDistillationTrainer,
     read_drm_discrete_vram_gib,
 )
-from photon.eval_harness import bootstrap_paired_excess_nll, evaluate_paired_perplexity, recgen_fork_test
-from photon.teacher_cache import CachedTeacherBatchIterator
+from racgen.eval_harness import bootstrap_paired_excess_nll, evaluate_paired_perplexity, racgen_fork_test
+from racgen.teacher_cache import CachedTeacherBatchIterator
 
 
 GPU_LOCK_PATH = Path("/tmp/r9700-gpu-serial.lock")
@@ -170,16 +170,16 @@ def evaluate_hf_perplexity(
 
 
 @torch.no_grad()
-def evaluate_photon_recgen_perplexity(
+def evaluate_racgen_recursive_perplexity(
     student,
     token_ids: torch.Tensor,
     window_size: int = 512,
     prefix_blocks: int = 2,
 ) -> float:
-    """Measure true RecGen perplexity using autoregressive recursive top-level updates."""
+    """Measure true Racgen perplexity using autoregressive recursive top-level updates."""
     prefix_tokens = int(prefix_blocks) * student.meta_block_size
     res = evaluate_paired_perplexity(
-        student, token_ids, mode="recgen", window_size=window_size, prefix_tokens=prefix_tokens
+        student, token_ids, mode="racgen", window_size=window_size, prefix_tokens=prefix_tokens
     )
     return float(res["ppl"])
 
@@ -247,7 +247,7 @@ def benchmark_hf_stock(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="R9700 PHOTON PoC Conversion & Distillation")
+    parser = argparse.ArgumentParser(description="R9700 RACGEN PoC Conversion & Distillation")
     parser.add_argument("--teacher-id", default="Qwen/Qwen3-1.7B")
     parser.add_argument("--chunk-sizes", type=int, nargs="+", default=[4])
     parser.add_argument("--lora-rank", type=int, default=32)
@@ -272,7 +272,7 @@ def main() -> None:
     parser.add_argument("--boundary-weight", type=float, default=0.25)
     parser.add_argument("--boundary-log-rms-weight", type=float, default=0.25)
     parser.add_argument("--recursive-weight", type=float, default=0.0)
-    parser.add_argument("--grounded-l1-recgen", action="store_true")
+    parser.add_argument("--grounded-l1-racgen", action="store_true")
     parser.add_argument("--use-token-feedback", action="store_true")
     parser.add_argument("--boundary-biased-chunker", action="store_true")
     parser.add_argument("--calibrate-gains", action="store_true")
@@ -399,7 +399,7 @@ def main() -> None:
             freeze_lm_head=True,
             recursive_loss_weight=args.recursive_weight,
             use_token_feedback=args.use_token_feedback,
-            grounded_l1_recgen=args.grounded_l1_recgen,
+            grounded_l1_racgen=args.grounded_l1_racgen,
             boundary_biased_chunker=args.boundary_biased_chunker,
             unfreeze_top_norm=True,
         )
@@ -439,7 +439,7 @@ def main() -> None:
             print(f"[calibrate] Boundary gains calibrated: {gain_calibration}", flush=True)
 
         (out_dir / "conversion_report.json").write_text(json.dumps(report.to_dict(), indent=2))
-        student.config.save_json(out_dir / "photon_config.json")
+        student.config.save_json(out_dir / "racgen_config.json")
 
         stock_blk_cfg = TransformerBlockConfig(
             hidden_size=teacher.config.hidden_size,
@@ -463,7 +463,7 @@ def main() -> None:
             student, test_ids, mode="hiergen", window_size=args.seq_len, prefix_tokens=1
         )
         pre_ppl = float(pre_eval["ppl"])
-        print(f"[eval] PHOTON (pre-distill, step 0) WikiText-2 PPL: {pre_ppl:.3f}", flush=True)
+        print(f"[eval] RACGEN (pre-distill, step 0) WikiText-2 PPL: {pre_ppl:.3f}", flush=True)
 
         metrics_jsonl = out_dir / "metrics.jsonl"
         ckpt_path = out_dir / "checkpoints" / "latest.pt"
@@ -498,9 +498,9 @@ def main() -> None:
             checkpoint_dir=str(out_dir / "checkpoints"),
             save_every=max(200, args.max_steps // 4),
             metrics_jsonl_path=str(metrics_jsonl),
-            detach_recgen_state=True,
+            detach_racgen_state=True,
         )
-        trainer = PhotonDistillationTrainer(
+        trainer = RacgenDistillationTrainer(
             student=student, teacher=teacher, config=dcfg, device=device, watchdog=watchdog
         )
 
@@ -552,7 +552,7 @@ def main() -> None:
                 tps = (step * toks_per_step) / elapsed
                 print(
                     f"[distill] step={step:4d}/{args.max_steps} | stg={rec['stage']} "
-                    f"p_rec={rec['recgen_prob']:.2f} lr={rec['lr']:.2e} | tot={rec['total_loss']:.4f} "
+                    f"p_rec={rec['racgen_prob']:.2f} lr={rec['lr']:.2e} | tot={rec['total_loss']:.4f} "
                     f"ce={rec['ce_loss']:.4f} kl={rec['kl_loss']:.4f} "
                     f"bnd={rec['boundary_loss']:.4f} rec={rec['recursive_loss']:.4f} | "
                     f"{tps:.0f} tok/s | VRAM={used_v:.2f}G RAM={ram_now:.1f}G | {elapsed:.0f}s",
@@ -571,9 +571,9 @@ def main() -> None:
         student.merge_lora()
         student.to(dtype=torch.bfloat16)
         student.eval()
-        bf16_path = out_dir / "photon_bf16.pt"
+        bf16_path = out_dir / "racgen_bf16.pt"
         torch.save(student.state_dict(), bf16_path)
-        print(f"[export] Saved merged BF16 PHOTON weights to {bf16_path}", flush=True)
+        print(f"[export] Saved merged BF16 RACGEN weights to {bf16_path}", flush=True)
 
         hier_full_eval = evaluate_paired_perplexity(
             student, test_ids, mode="hiergen", window_size=args.seq_len, prefix_tokens=1
@@ -581,17 +581,17 @@ def main() -> None:
         hier_paired_eval = evaluate_paired_perplexity(
             student, test_ids, mode="hiergen", window_size=args.seq_len, prefix_tokens=args.eval_prefix_tokens
         )
-        recgen_paired_eval = evaluate_paired_perplexity(
-            student, test_ids, mode="recgen", window_size=args.seq_len, prefix_tokens=args.eval_prefix_tokens
+        racgen_paired_eval = evaluate_paired_perplexity(
+            student, test_ids, mode="racgen", window_size=args.seq_len, prefix_tokens=args.eval_prefix_tokens
         )
         hier_excess = bootstrap_paired_excess_nll(hier_paired_eval, stock_paired_eval)
-        recgen_excess = bootstrap_paired_excess_nll(recgen_paired_eval, stock_paired_eval)
+        racgen_excess = bootstrap_paired_excess_nll(racgen_paired_eval, stock_paired_eval)
         post_ppl = float(hier_full_eval["ppl"])
-        recgen_ppl = float(recgen_paired_eval["ppl"])
+        racgen_ppl = float(racgen_paired_eval["ppl"])
 
         # G1 Fork Test
         B = student.meta_block_size
-        fork_res = recgen_fork_test(
+        fork_res = racgen_fork_test(
             student,
             prompt_ids=test_ids[: B * 4].unsqueeze(0),
             block_a=test_ids[B * 4 : B * 5].unsqueeze(0),
@@ -600,7 +600,7 @@ def main() -> None:
         print(
             f"[eval] WikiText-2 PPL: Stock={stock_ppl:.3f} (paired={stock_paired_eval['ppl']:.3f}) | "
             f"HierGen={post_ppl:.3f} (paired={hier_paired_eval['ppl']:.3f}, excess={hier_excess['excess_nll']:+.4f} nats) | "
-            f"RecGen(paired)={recgen_ppl:.3f} (excess={recgen_excess['excess_nll']:+.4f} nats) | "
+            f"Racgen(paired)={racgen_ppl:.3f} (excess={racgen_excess['excess_nll']:+.4f} nats) | "
             f"ForkTest={fork_res['passed']} (logit_diff={fork_res['next_block_logit_max_diff']:.4f})",
             flush=True,
         )
@@ -613,30 +613,30 @@ def main() -> None:
         sample_lines = []
         for sp in sample_prompts:
             pids = tokenizer.encode(sp, return_tensors="pt").to(device)
-            gen_ids, _ = student.generate(pids, max_new_tokens=96, mode="recgen", temperature=0.0)
+            gen_ids, _ = student.generate(pids, max_new_tokens=96, mode="racgen", temperature=0.0)
             decoded = tokenizer.decode(gen_ids[0], skip_special_tokens=True)
-            sample_lines.append(f"=== PROMPT ===\n{sp}\n=== PHOTON RECGEN ===\n{decoded}\n")
+            sample_lines.append(f"=== PROMPT ===\n{sp}\n=== Racgen recursive generation ===\n{decoded}\n")
         (out_dir / "samples.txt").write_text("\n".join(sample_lines), encoding="utf-8")
 
         if not args.skip_bench:
-            _ = benchmark_photon(
+            _ = benchmark_racgen(
                 student,
                 torch.randint(0, student.config.vocab_size, (1, 128), device=device),
                 16,
-                mode="recgen",
+                mode="racgen",
                 name="warmup",
             )
             chunk_tag = "x".join(str(c) for c in args.chunk_sizes)
             for ctx in args.bench_contexts:
                 prompt = torch.randint(0, student.config.vocab_size, (1, ctx), device=device)
-                for mode in ("hiergen", "recgen"):
+                for mode in ("hiergen", "racgen"):
                     try:
-                        row = benchmark_photon(
+                        row = benchmark_racgen(
                             student,
                             prompt,
                             args.bench_decode_len,
                             mode=mode,
-                            name=f"PHOTON-{chunk_tag}-Qwen3-1.7B",
+                            name=f"RACGEN-{chunk_tag}-Qwen3-1.7B",
                         )
                         bench_rows.append(row)
                         print(
@@ -659,9 +659,9 @@ def main() -> None:
             "corpus": corpus_desc,
             "gain_calibration": gain_calibration,
             "stock_wikitext2_ppl": stock_ppl,
-            "photon_pre_distill_ppl": pre_ppl,
-            "photon_post_distill_ppl": post_ppl,
-            "photon_post_recgen_ppl": recgen_ppl,
+            "racgen_pre_distill_ppl": pre_ppl,
+            "racgen_post_distill_ppl": post_ppl,
+            "racgen_post_racgen_ppl": racgen_ppl,
             "paired_eval": {
                 "window_size": args.seq_len,
                 "prefix_tokens": args.eval_prefix_tokens,
@@ -669,11 +669,11 @@ def main() -> None:
                 "corpus_sha256": stock_paired_eval["corpus_sha256"],
                 "stock_ppl": stock_paired_eval["ppl"],
                 "hiergen_ppl": hier_paired_eval["ppl"],
-                "recgen_ppl": recgen_paired_eval["ppl"],
+                "racgen_ppl": racgen_paired_eval["ppl"],
                 "hiergen_excess": hier_excess,
-                "recgen_excess": recgen_excess,
+                "racgen_excess": racgen_excess,
             },
-            "recgen_fork_test": fork_res,
+            "racgen_fork_test": fork_res,
             "total_wall_seconds": time.perf_counter() - t_start_all,
             "bench_rows": [asdict(r) for r in bench_rows],
             "analytical_kv_scaling": scaling,

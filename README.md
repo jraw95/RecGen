@@ -1,12 +1,12 @@
-# RecGen
+# Racgen
 
 A big thanks to Neon and Astra6.2
 
-An open PyTorch implementation of PHOTON hierarchical autoregressive generation and a converter for pretrained causal Transformers. Start with the [interactive architecture diagram](docs/photon_flow.html), the [design notes](DESIGN.md), or the [original PHOTON paper](https://arxiv.org/abs/2512.20687).
+Racgen converts pretrained causal Transformers into hierarchical autoregressive generators. It is an independent PyTorch implementation based on research by Ichikawa et al. Start with the [interactive architecture diagram](docs/racgen_flow.html), the [design notes](DESIGN.md), or the [reference paper by Ichikawa et al.](https://arxiv.org/abs/2512.20687).
 
 ## How it works
 
-The converter transplants Transformer layers into a hierarchy that processes chunks at different resolutions. HierGen runs the hierarchy during generation. RecGen uses recursive representations to reduce encoder work. In the grounded single-level variant (`L=1`), each completed block feeds its realized token embeddings back into the coarse encoder so that the next block can depend on the actual tokens emitted.
+The converter transplants Transformer layers into a hierarchy that processes chunks at different resolutions. HierGen runs the hierarchy during generation. Racgen uses recursive representations to reduce encoder work. In the grounded single-level variant (`L=1`), each completed block feeds its realized token embeddings back into the coarse encoder so that the next block can depend on the actual tokens emitted.
 
 Distillation matches student and teacher states at causal chunk boundaries. Directional matching aligns representations, while RMS gain calibration addresses their scale. Tiled linear cross-entropy and knowledge distillation compute the vocabulary projection over small groups of positions. An optional offline top-k teacher cache stores the leading probabilities and remaining probability mass for training without a resident teacher.
 
@@ -27,4 +27,4 @@ For pretrained conversion, inspect the available options with `python scripts/ru
 
 ## Live visualizer
 
-Run `PHOTON_VIZ_HOST=localhost python viz/server.py` and open <http://localhost:8775>. The dashboard reads training logs and benchmark results under `runs/`. The Architecture view works before any runs exist.
+Run `Racgen_VIZ_HOST=localhost python viz/server.py` and open <http://localhost:8775>. The dashboard reads training logs and benchmark results under `runs/`. The Architecture view works before any runs exist.

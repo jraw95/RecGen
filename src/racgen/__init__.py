@@ -1,8 +1,8 @@
-"""PHOTON: Parallel Hierarchical Operation for Top-down Networks (arXiv:2512.20687)."""
+"""Racgen hierarchical generation (arXiv:2512.20687)."""
 
-from photon.cache import HFHybridCacheAdapter, LayerKVCache, PhotonKVCache, StackKVCache
-from photon.config import LoRAConfig, PhotonConfig, TransformerBlockConfig
-from photon.convert import (
+from racgen.cache import HFHybridCacheAdapter, LayerKVCache, RacgenKVCache, StackKVCache
+from racgen.config import LoRAConfig, RacgenConfig, TransformerBlockConfig
+from racgen.convert import (
     ConversionReport,
     ConversionSpec,
     HFHybridBackboneWrapper,
@@ -11,30 +11,30 @@ from photon.convert import (
     convert_from_toy_transformer,
     inspect_hf_model,
 )
-from photon.distill import (
+from racgen.distill import (
     DistillConfig,
     MemoryWatchdog,
-    PhotonDistillationTrainer,
+    RacgenDistillationTrainer,
     compute_boundary_matching_loss,
 )
-from photon.eval_harness import (
+from racgen.eval_harness import (
     bootstrap_paired_excess_nll,
     evaluate_paired_perplexity,
-    recgen_fork_test,
+    racgen_fork_test,
 )
-from photon.model import (
-    PhotonGenerationState,
-    PhotonModel,
-    PhotonOutput,
+from racgen.model import (
+    RacgenGenerationState,
+    RacgenModel,
+    RacgenOutput,
     VanillaCausalLM,
 )
-from photon.teacher_cache import (
+from racgen.teacher_cache import (
     CachedTeacherBatch,
     CachedTeacherBatchIterator,
     build_memmap_corpus,
     build_teacher_cache,
 )
-from photon.tiled_loss import tiled_linear_ce_bucket_kd, tiled_linear_dense_ce_kd
+from racgen.tiled_loss import tiled_linear_ce_bucket_kd, tiled_linear_dense_ce_kd
 
 __all__ = [
     "CachedTeacherBatch",
@@ -48,12 +48,12 @@ __all__ = [
     "LoRAConfig",
     "MemoryWatchdog",
     "MoEFreezePolicy",
-    "PhotonConfig",
-    "PhotonDistillationTrainer",
-    "PhotonGenerationState",
-    "PhotonKVCache",
-    "PhotonModel",
-    "PhotonOutput",
+    "RacgenConfig",
+    "RacgenDistillationTrainer",
+    "RacgenGenerationState",
+    "RacgenKVCache",
+    "RacgenModel",
+    "RacgenOutput",
     "StackKVCache",
     "TransformerBlockConfig",
     "VanillaCausalLM",
@@ -65,7 +65,7 @@ __all__ = [
     "convert_from_toy_transformer",
     "evaluate_paired_perplexity",
     "inspect_hf_model",
-    "recgen_fork_test",
+    "racgen_fork_test",
     "tiled_linear_ce_bucket_kd",
     "tiled_linear_dense_ce_kd",
 ]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Finalize, merge LoRA, export BF16 weights, evaluate paired HierGen+RecGen PPL, and benchmark a saved checkpoint."""
+"""Finalize, merge LoRA, export BF16 weights, evaluate paired HierGen+Racgen PPL, and benchmark a saved checkpoint."""
 
 from __future__ import annotations
 
@@ -17,17 +17,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from photon.bench import (
+from racgen.bench import (
     BenchRow,
     analytical_kv_scaling_table,
-    benchmark_photon,
+    benchmark_racgen,
     format_markdown_table,
 )
-from photon.config import PhotonConfig, TransformerBlockConfig
-from photon.convert import inspect_hf_model
-from photon.distill import MemoryWatchdog
-from photon.eval_harness import evaluate_paired_perplexity, recgen_fork_test
-from photon.model import PhotonModel
+from racgen.config import RacgenConfig, TransformerBlockConfig
+from racgen.convert import inspect_hf_model
+from racgen.distill import MemoryWatchdog
+from racgen.eval_harness import evaluate_paired_perplexity, racgen_fork_test
+from racgen.model import RacgenModel
 from run_r9700_poc import acquire_r9700_lock
 
 
@@ -79,10 +79,10 @@ def main() -> None:
         ckpt.pop("optimizer_state_dict", None)
         global_step = int(ckpt["global_step"])
         ckpt_history = list(ckpt.get("history", []))
-        if "photon_config" in ckpt:
-            cfg = PhotonConfig.from_dict(ckpt["photon_config"])
+        if "racgen_config" in ckpt:
+            cfg = RacgenConfig.from_dict(ckpt["racgen_config"])
         else:
-            cfg = PhotonConfig.load_json(run_dir / "photon_config.json")
+            cfg = RacgenConfig.load_json(run_dir / "racgen_config.json")
 
         if cfg.backbone_mode != "native":
             raise NotImplementedError(
@@ -97,9 +97,9 @@ def main() -> None:
         del ckpt
         gc.collect()
 
-        model = PhotonModel(cfg)
+        model = RacgenModel(cfg)
         if "decoders.0.norm.weight" in state_dict:
-            from photon.layers import RMSNorm
+            from racgen.layers import RMSNorm
             model.decoders[0].norm = RMSNorm(cfg.decoder_embed_dim, eps=cfg.rms_norm_eps)
         if cfg.lora.enabled:
             model.encoders[-1].inject_lora(cfg.lora, freeze_base=True)  # type: ignore[union-attr]
@@ -114,7 +114,7 @@ def main() -> None:
         print(f"[load] Loaded step {global_step} from {run_dir}, merged {merged} LoRA adapters.", flush=True)
 
         # Export merged BF16 weights for serving & speed tests.
-        bf16_path = run_dir / "photon_bf16.pt"
+        bf16_path = run_dir / "racgen_bf16.pt"
         torch.save(model.state_dict(), bf16_path)
 
         # Reconcile metrics.jsonl safely through global_step (tolerating torn last records).
@@ -148,11 +148,11 @@ def main() -> None:
         hier_paired = evaluate_paired_perplexity(
             model, test_ids, mode="hiergen", window_size=args.window_size, prefix_tokens=args.eval_prefix_tokens
         )
-        recgen_paired = evaluate_paired_perplexity(
-            model, test_ids, mode="recgen", window_size=args.window_size, prefix_tokens=args.eval_prefix_tokens
+        racgen_paired = evaluate_paired_perplexity(
+            model, test_ids, mode="racgen", window_size=args.window_size, prefix_tokens=args.eval_prefix_tokens
         )
         B = model.meta_block_size
-        fork_res = recgen_fork_test(
+        fork_res = racgen_fork_test(
             model,
             prompt_ids=test_ids[: B * 4].unsqueeze(0),
             block_a=test_ids[B * 4 : B * 5].unsqueeze(0),
@@ -160,7 +160,7 @@ def main() -> None:
         )
         print(
             f"[eval] WikiText-2 PPL: HierGen(full)={hier_full['ppl']:.3f} | "
-            f"HierGen(paired)={hier_paired['ppl']:.3f} | RecGen(paired)={recgen_paired['ppl']:.3f} | "
+            f"HierGen(paired)={hier_paired['ppl']:.3f} | Racgen(paired)={racgen_paired['ppl']:.3f} | "
             f"ForkTest={fork_res['passed']}",
             flush=True,
         )
@@ -172,9 +172,9 @@ def main() -> None:
         sample_lines = []
         for sp in sample_prompts:
             pids = tokenizer.encode(sp, return_tensors="pt").to(device)
-            gen_ids, _ = model.generate(pids, max_new_tokens=96, mode="recgen", temperature=0.0)
+            gen_ids, _ = model.generate(pids, max_new_tokens=96, mode="racgen", temperature=0.0)
             sample_lines.append(
-                f"=== PROMPT ===\n{sp}\n=== PHOTON RECGEN ===\n{tokenizer.decode(gen_ids[0], skip_special_tokens=True)}\n"
+                f"=== PROMPT ===\n{sp}\n=== Racgen recursive generation ===\n{tokenizer.decode(gen_ids[0], skip_special_tokens=True)}\n"
             )
         (run_dir / "samples.txt").write_text("\n".join(sample_lines), encoding="utf-8")
 
@@ -195,15 +195,15 @@ def main() -> None:
                         bench_rows.append(BenchRow(**r))
 
         if not args.skip_bench:
-            _ = benchmark_photon(model, torch.randint(0, cfg.vocab_size, (1, 128), device=device), 16, mode="recgen")
+            _ = benchmark_racgen(model, torch.randint(0, cfg.vocab_size, (1, 128), device=device), 16, mode="racgen")
             chunk_tag = "x".join(str(c) for c in cfg.chunk_sizes)
             model_tag = Path(teacher_id).name
             for ctx in args.bench_contexts:
                 prompt = torch.randint(0, cfg.vocab_size, (1, ctx), device=device)
-                for mode in ("hiergen", "recgen"):
+                for mode in ("hiergen", "racgen"):
                     try:
-                        row = benchmark_photon(
-                            model, prompt, args.bench_decode_len, mode=mode, name=f"PHOTON-{chunk_tag}-{model_tag}"
+                        row = benchmark_racgen(
+                            model, prompt, args.bench_decode_len, mode=mode, name=f"RACGEN-{chunk_tag}-{model_tag}"
                         )
                         bench_rows.append(row)
                         print(
@@ -224,18 +224,18 @@ def main() -> None:
             "chunk_sizes": list(cfg.chunk_sizes),
             "max_steps": global_step,
             "stock_wikitext2_ppl": stock_ppl,
-            "photon_pre_distill_ppl": existing_summary.get("photon_pre_distill_ppl"),
-            "photon_post_distill_ppl": hier_full["ppl"],
-            "photon_post_recgen_ppl": recgen_paired["ppl"],
+            "racgen_pre_distill_ppl": existing_summary.get("racgen_pre_distill_ppl"),
+            "racgen_post_distill_ppl": hier_full["ppl"],
+            "racgen_post_racgen_ppl": racgen_paired["ppl"],
             "paired_eval": {
                 "window_size": args.window_size,
                 "prefix_tokens": args.eval_prefix_tokens,
                 "token_count": hier_paired["token_count"],
                 "corpus_sha256": hier_paired["corpus_sha256"],
                 "hiergen_ppl": hier_paired["ppl"],
-                "recgen_ppl": recgen_paired["ppl"],
+                "racgen_ppl": racgen_paired["ppl"],
             },
-            "recgen_fork_test": fork_res,
+            "racgen_fork_test": fork_res,
             "finalize_wall_seconds": time.perf_counter() - t0,
             "bench_rows": [asdict(r) for r in bench_rows],
             "analytical_kv_scaling": (

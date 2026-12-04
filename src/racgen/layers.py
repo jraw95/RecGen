@@ -1,4 +1,4 @@
-"""Core neural network building blocks for PHOTON (arXiv:2512.20687)."""
+"""Core neural network building blocks for RACGEN (arXiv:2512.20687)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from photon.cache import LayerKVCache, StackKVCache
-from photon.config import LoRAConfig, TransformerBlockConfig
+from racgen.cache import LayerKVCache, StackKVCache
+from racgen.config import LoRAConfig, TransformerBlockConfig
 
 
 class RMSNorm(nn.Module):
@@ -313,7 +313,7 @@ class TransformerBlock(nn.Module):
 
 
 class CausalTransformerStack(nn.Module):
-    """Causal Transformer stack used for PHOTON Context Encoders F^(l) & Decoders G^(l)."""
+    """Causal Transformer stack used for RACGEN Context Encoders F^(l) & Decoders G^(l)."""
 
     def __init__(self, cfg: TransformerBlockConfig, with_final_norm: bool = True) -> None:
         super().__init__()
@@ -418,7 +418,7 @@ class CausalTransformerStack(nn.Module):
 
 
 class ContextChunker(nn.Module):
-    """PHOTON Context Chunker C^(l): compresses C_l vectors of dim D_{l-1} into 1 vector of dim D_l.
+    """RACGEN Context Chunker C^(l): compresses C_l vectors of dim D_{l-1} into 1 vector of dim D_l.
 
     Modes:
       - "concat": zero-parameter concatenation (requires C_l * D_{l-1} == D_l), as in paper l=1.
@@ -497,7 +497,7 @@ class ContextChunker(nn.Module):
 
 
 class ContextConverter(nn.Module):
-    """PHOTON Context Converter U^(l): expands 1 latent vector (D_l) into R_l prefix vectors (D_{l-1}).
+    """RACGEN Context Converter U^(l): expands 1 latent vector (D_l) into R_l prefix vectors (D_{l-1}).
 
     Equivalent to a kernel_size=1 Conv1d mapping D_l -> R_l * D_{l-1} with bias, matching exact
     parameter counts in paper Tables 9-11 (R_l = 2).

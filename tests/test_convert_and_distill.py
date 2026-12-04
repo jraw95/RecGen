@@ -9,21 +9,21 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from photon.config import LoRAConfig, TransformerBlockConfig
-from photon.convert import (
+from racgen.config import LoRAConfig, TransformerBlockConfig
+from racgen.convert import (
     ConversionSpec,
     MoEFreezePolicy,
     convert_from_toy_transformer,
     inspect_hf_model,
 )
-from photon.distill import (
+from racgen.distill import (
     DistillConfig,
     MemoryGuardError,
     MemoryWatchdog,
-    PhotonDistillationTrainer,
+    RacgenDistillationTrainer,
 )
-from photon.layers import LoRALinear
-from photon.model import VanillaCausalLM
+from racgen.layers import LoRALinear
+from racgen.model import VanillaCausalLM
 
 
 class TestConvertAndDistill(unittest.TestCase):
@@ -72,7 +72,7 @@ class TestConvertAndDistill(unittest.TestCase):
         self.assertGreater(report.trainable_params, 0)
 
     def test_end_to_end_50_step_cpu_distillation_decreases_loss(self) -> None:
-        """Convert toy Transformer -> PHOTON and run 50-step 3-stage distillation on CPU."""
+        """Convert toy Transformer -> RACGEN and run 50-step 3-stage distillation on CPU."""
         torch.manual_seed(61)
         vocab_size = 32
         stock_cfg = TransformerBlockConfig(
@@ -131,7 +131,7 @@ class TestConvertAndDistill(unittest.TestCase):
                 save_every=25,
             )
             watchdog = MemoryWatchdog(min_start_ram_gib=0.1, min_runtime_ram_gib=0.1)
-            trainer = PhotonDistillationTrainer(
+            trainer = RacgenDistillationTrainer(
                 student=student, teacher=teacher, config=dcfg, device="cpu", watchdog=watchdog
             )
             history = trainer.train(batch_stream())
@@ -156,7 +156,7 @@ class TestConvertAndDistill(unittest.TestCase):
             # Verify checkpoint resume loads cleanly and continues.
             ckpt = Path(tmpdir) / "latest.pt"
             self.assertTrue(ckpt.exists())
-            trainer2 = PhotonDistillationTrainer(
+            trainer2 = RacgenDistillationTrainer(
                 student=student, teacher=teacher, config=dcfg, device="cpu", watchdog=watchdog
             )
             loaded_step = trainer2.load_checkpoint(ckpt)
@@ -191,7 +191,7 @@ class TestConvertAndDistill(unittest.TestCase):
     def test_convert_from_real_hf_qwen3_config_cpu(self) -> None:
         """Verify end-to-end conversion from an actual transformers.Qwen3ForCausalLM on CPU."""
         from transformers import Qwen3Config, Qwen3ForCausalLM
-        from photon.convert import convert_from_hf_causal_lm
+        from racgen.convert import convert_from_hf_causal_lm
 
         torch.manual_seed(62)
         qwen3_cfg = Qwen3Config(
@@ -214,18 +214,18 @@ class TestConvertAndDistill(unittest.TestCase):
             decoder_layers=(2, 1),
             lora=LoRAConfig(enabled=True, rank=4, alpha=8.0),
         )
-        photon, report = convert_from_hf_causal_lm(hf_model, spec)
+        racgen, report = convert_from_hf_causal_lm(hf_model, spec)
         self.assertEqual(report.source_architecture, "qwen3")
         self.assertEqual(report.lora_wrapped_modules, 16)
-        self.assertEqual(photon.config.backbone_mode, "native")
+        self.assertEqual(racgen.config.backbone_mode, "native")
 
-        # Verify forward + RecGen generate run cleanly on converted Qwen3 model!
+        # Verify forward + Racgen generate run cleanly on converted Qwen3 model!
         ids = torch.randint(0, 128, (1, 32))
         with torch.no_grad():
-            out = photon(ids, labels=ids)
+            out = racgen(ids, labels=ids)
             self.assertEqual(out.logits.shape, (1, 32, 128))
             self.assertIsNotNone(out.total_loss)
-            gen_ids, state = photon.generate(ids[:, :16], max_new_tokens=16, mode="recgen")
+            gen_ids, state = racgen.generate(ids[:, :16], max_new_tokens=16, mode="racgen")
             self.assertEqual(gen_ids.shape, (1, 32))
             self.assertEqual(state.lower_encoder_calls, 0)
             self.assertEqual(state.kv_cache.encoder_level_bytes(0), 0)

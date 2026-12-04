@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>How PHOTON Works</title>
+<title>How Racgen Works</title>
 <style>
 :root{
   --bg:#f6f7fb;--panel:#ffffff;--panel2:#f0f2f8;--line:#dfe3ec;--grid:#e9ecf3;
@@ -104,15 +104,15 @@ footer{color:var(--faint);font-size:12px;margin-top:22px}
 </head>
 <body>
 <div class="top">
-  <span class="brand">PHOTON</span>
-  <nav class="nav"><a href="/">Runs Dashboard</a><a href="/architecture" class="on">How PHOTON Works</a></nav>
+  <span class="brand">Racgen</span>
+  <nav class="nav"><a href="/">Runs Dashboard</a><a href="/architecture" class="on">How Racgen Works</a></nav>
   <span class="spacer"></span>
   <button id="themeBtn" title="Cycle theme: auto / light / dark">Theme: auto</button>
 </div>
 <main>
 <div class="hero">
-  <h1>How PHOTON works, and how we convert Qwen3-1.7B into it</h1>
-  <p><b>PHOTON</b> (<i>Parallel Hierarchical Operation for Top-down Networks</i>, arXiv:2512.20687) stops scanning the whole history token by token. A small bottom-up encoder compresses every <span class="mono">B = 16</span> tokens into one latent. The 20-layer backbone runs once per meta-block. Small local decoders then produce the 16 tokens in parallel. Every number below comes from <span class="mono">DESIGN.md</span> or the R9700 run <span class="mono">runs/qwen3-1.7b-4x4</span>.</p>
+  <h1>How Racgen works, and how we convert Qwen3-1.7B into it</h1>
+  <p><b>Racgen</b> (based on arXiv:2512.20687) stops scanning the whole history token by token. A small bottom-up encoder compresses every <span class="mono">B = 16</span> tokens into one latent. The 20-layer backbone runs once per meta-block. Small local decoders then produce the 16 tokens in parallel. Every number below comes from <span class="mono">DESIGN.md</span> or the R9700 run <span class="mono">runs/qwen3-1.7b-4x4</span>.</p>
   <div class="kpis">
     <div class="kpi g"><div class="v">25.9×</div><div class="l">faster decode at 32K<br>19.0 → 493.2 tok/s</div></div>
     <div class="kpi b"><div class="v">415×</div><div class="l">TPM at 32K (tok/s per GiB KV)<br>5.4 → 2,251.6</div></div>
@@ -124,7 +124,7 @@ footer{color:var(--faint);font-size:12px;margin-top:22px}
 <!-- ============ SECTION 1 ============ -->
 <section class="card" id="s1">
   <div class="sec-h"><span class="n">1</span><h2>Horizontal scanning vs. vertical hierarchy</h2></div>
-  <p class="lede">Drag the slider to generate tokens. A stock Transformer re-reads every cached token in all 28 layers for each new token. PHOTON reads one short local window and one top-level state per 16 tokens.</p>
+  <p class="lede">Drag the slider to generate tokens. A stock Transformer re-reads every cached token in all 28 layers for each new token. Racgen reads one short local window and one top-level state per 16 tokens.</p>
   <div class="controls">
     <button id="s1play">▶ Play</button>
     <input type="range" id="s1k" min="0" max="31" value="21" aria-label="Token being generated">
@@ -135,8 +135,8 @@ footer{color:var(--faint);font-size:12px;margin-top:22px}
       <svg id="s1a" viewBox="0 0 360 200" role="img" aria-label="Stock transformer attention over all previous tokens"></svg>
       <div class="stat" id="s1as"></div>
     </div>
-    <div class="pane"><h3>PHOTON (4,4) <small>vertical multi-resolution scan</small></h3>
-      <svg id="s1b" viewBox="0 0 360 200" role="img" aria-label="PHOTON hierarchy: token sees local window and previous top-level state"></svg>
+    <div class="pane"><h3>Racgen (4,4) <small>vertical multi-resolution scan</small></h3>
+      <svg id="s1b" viewBox="0 0 360 200" role="img" aria-label="Racgen hierarchy: token sees local window and previous top-level state"></svg>
       <div class="stat" id="s1bs"></div>
     </div>
   </div>
@@ -144,13 +144,13 @@ footer{color:var(--faint);font-size:12px;margin-top:22px}
   <table class="tbl">
     <tr><th>Per sequence of length <i>T</i></th><th>Global KV size</th><th>KV read traffic</th><th>Qwen3-1.7B B/token</th><th>@128K</th></tr>
     <tr><td>Stock (28 L, 8 KVh, d=128)</td><td>O(T)</td><td>O(T²)</td><td>114,688</td><td>14.000 GiB</td></tr>
-    <tr><td>PHOTON RecGen (4,4), B=16</td><td>O(T/B)</td><td>O((T/B)²)</td><td>5,120</td><td>0.625 GiB</td></tr>
-    <tr><td>PHOTON local decoders</td><td colspan="2" style="text-align:center">O(1), bounded window R+C−1 = 5</td><td colspan="2">320 KiB total, independent of T</td></tr>
+    <tr><td>Racgen recursive (4,4), B=16</td><td>O(T/B)</td><td>O((T/B)²)</td><td>5,120</td><td>0.625 GiB</td></tr>
+    <tr><td>Racgen local decoders</td><td colspan="2" style="text-align:center">O(1), bounded window R+C−1 = 5</td><td colspan="2">320 KiB total, independent of T</td></tr>
   </table></div>
 
-  <h3 style="margin:18px 0 2px;font-size:15px">The PHOTON “U”: bottom-up encoder → top-down decoder</h3>
+  <h3 style="margin:18px 0 2px;font-size:15px">The Racgen “U”: bottom-up encoder → top-down decoder</h3>
   <p class="lede" style="margin-bottom:6px">Click a module for its dimensions and the Qwen3 layers it inherits. Dimensions: <i>T</i> tokens, D = 2048, C₁ = C₂ = 4, R₁ = R₂ = 2.</p>
-  <svg id="u" viewBox="0 0 720 330" role="img" aria-label="PHOTON U-shaped architecture">
+  <svg id="u" viewBox="0 0 720 330" role="img" aria-label="Racgen U-shaped architecture">
     <defs>
       <marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="var(--muted)"/></marker>
       <marker id="ahr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="var(--red)"/></marker>
@@ -166,14 +166,14 @@ footer{color:var(--faint);font-size:12px;margin-top:22px}
 
 <!-- ============ SECTION 2 ============ -->
 <section class="card s2" id="s2">
-  <div class="sec-h"><span class="n">2</span><h2>Recursive generation (RecGen), step by step</h2></div>
+  <div class="sec-h"><span class="n">2</span><h2>Recursive generation (Racgen), step by step</h2></div>
   <p class="lede">A 32-token prompt (2 meta-blocks) followed by generation of meta-block 3. The memory meter uses the real Qwen3-1.7B (4,4) sizes for a <b>32K-token</b> prompt.</p>
   <div class="controls">
     <div class="steps" id="s2steps"></div>
     <span class="spacer"></span>
     <button id="s2prev">◀</button><button id="s2next">Next ▶</button><button id="s2play">▶ Play all</button>
   </div>
-  <svg id="rg" viewBox="0 0 760 420" role="img" aria-label="RecGen step-through diagram"></svg>
+  <svg id="rg" viewBox="0 0 760 420" role="img" aria-label="Racgen step-through diagram"></svg>
   <div class="legend">
     <span><i style="background:var(--enc)"></i>bottom-up encoder ℱ⁽¹⁾ / KV⁽¹⁾</span>
     <span><i style="background:var(--bb)"></i>backbone ℱ⁽²⁾ / KV⁽²⁾ (only global cache)</span>
@@ -212,9 +212,9 @@ footer{color:var(--faint);font-size:12px;margin-top:22px}
 
 <!-- ============ SECTION 4 ============ -->
 <section class="card" id="s4">
-  <div class="sec-h"><span class="n">4</span><h2>Transformer → PHOTON: weight transplant and 3-stage distillation</h2></div>
-  <p class="lede">The 28 pretrained Qwen3-1.7B layers are split, not retrained from scratch. Fujitsu's PHOTON is pretrained on 134B tokens. We keep the pretrained weights and train only bridges, decoders and LoRA adapters.</p>
-  <svg id="surg" viewBox="0 0 720 400" role="img" aria-label="Qwen3-1.7B layer to PHOTON module mapping"></svg>
+  <div class="sec-h"><span class="n">4</span><h2>Transformer → Racgen: weight transplant and 3-stage distillation</h2></div>
+  <p class="lede">The 28 pretrained Qwen3-1.7B layers are split, not retrained from scratch. The reference model was pretrained on 134B tokens. We keep the pretrained weights and train only bridges, decoders and LoRA adapters.</p>
+  <svg id="surg" viewBox="0 0 720 400" role="img" aria-label="Qwen3-1.7B layer to Racgen module mapping"></svg>
   <div class="kpis" style="margin-top:6px">
     <div class="kpi"><div class="v" style="font-size:19px">1,775,533,056</div><div class="l">total parameters</div></div>
     <div class="kpi g"><div class="v" style="font-size:19px">457,646,080</div><div class="l">trainable (25.8%)</div></div>
@@ -234,12 +234,12 @@ footer{color:var(--faint);font-size:12px;margin-top:22px}
 
   <h3 style="margin:16px 0 4px;font-size:15px">Distillation from the frozen teacher</h3>
   <div class="eq">ℒ = λ<sub>ce</sub>·CE(z<sub>S</sub>, t<sub>2:T</sub>) + λ<sub>kl</sub>·τ²·KL(softmax(z<sub>T</sub>/τ) ‖ softmax(z<sub>S</sub>/τ)) + λ<sub>hid</sub>·(1 − cos(X̂⁽⁰⁾, H<sub>T</sub>)) + α·ℒ<sub>rec</sub>,   τ = 2, α = 0.3</div>
-  <p class="note" style="margin-top:0">Alignment: <span class="mono">photon_logits[:, 1:]</span> ↔ <span class="mono">teacher_logits[:, :-1]</span> ↔ <span class="mono">labels = input_ids[:, 1:]</span>. ℒ<sub>rec</sub> is the paper's Eq. (9), a cosine consistency loss between X̂⁽ˡ⁻¹⁾ and X⁽ˡ⁻¹⁾.</p>
+  <p class="note" style="margin-top:0">Alignment: <span class="mono">racgen_logits[:, 1:]</span> ↔ <span class="mono">teacher_logits[:, :-1]</span> ↔ <span class="mono">labels = input_ids[:, 1:]</span>. ℒ<sub>rec</sub> is the paper's Eq. (9), a cosine consistency loss between X̂⁽ˡ⁻¹⁾ and X⁽ˡ⁻¹⁾.</p>
   <svg id="dist" viewBox="0 0 720 120" role="img" aria-label="Teacher student distillation flow"></svg>
   <div class="stages">
     <div class="stage" style="border-color:var(--enc)"><b style="color:var(--enc)">Stage 1 · bridge warm-up</b><span class="mono">20% · steps 1–80</span><br>ℱ⁽²⁾ + LoRA and embeddings/LM head frozen. Trains 𝒞, 𝒰, X̂₀, ℱ⁽¹⁾ and 𝒢 at LR 3e-4. λ<sub>kl</sub> = 1, λ<sub>ce</sub> = 0.5, λ<sub>hid</sub> = 0.5.</div>
     <div class="stage" style="border-color:var(--bb)"><b style="color:var(--bb)">Stage 2 · joint LoRA + hierarchy</b><span class="mono">60% · steps 81–320</span><br>Unfreezes the LoRA adapters on the 20-layer backbone (LR 1e-4, cosine decay), so the backbone learns to attend over compressed chunk states A⁽²⁾.</div>
-    <div class="stage" style="border-color:var(--red)"><b style="color:var(--red)">Stage 3 · RecGen rollout</b><span class="mono">20% · steps 321–400</span><br><span class="mono">recgen_prob</span> ramps 0 → 1, feeding Â<sub>g</sub>⁽²⁾ = 𝒞⁽²⁾(X̂⁽¹⁾) instead of A<sub>g</sub>⁽²⁾. This closes the train/test gap for RecGen.</div>
+    <div class="stage" style="border-color:var(--red)"><b style="color:var(--red)">Stage 3 · Racgen rollout</b><span class="mono">20% · steps 321–400</span><br><span class="mono">racgen_prob</span> ramps 0 → 1, feeding Â<sub>g</sub>⁽²⁾ = 𝒞⁽²⁾(X̂⁽¹⁾) instead of A<sub>g</sub>⁽²⁾. This closes the train/test gap for Racgen.</div>
   </div>
 
   <h3 style="margin:18px 0 4px;font-size:15px">Measured on the R9700 <small style="color:var(--muted);font-weight:400">· decode 64 tokens, batch 1, BF16</small></h3>
@@ -247,10 +247,10 @@ footer{color:var(--faint);font-size:12px;margin-top:22px}
     <div class="kpi g"><div class="v">25.9×</div><div class="l">decode tok/s @32K<br>19.0 → 493.2</div></div>
     <div class="kpi e"><div class="v">26.0×</div><div class="l">TTFT @32K<br>2,975 → 114.5 ms</div></div>
     <div class="kpi b"><div class="v">415×</div><div class="l">TPM @32K<br>5.42 → 2,251.6 tok/s/GiB</div></div>
-    <div class="kpi r"><div class="v">OOM → 451</div><div class="l">tok/s @64K: stock out of memory, RecGen 451.5 with 448 MiB KV</div></div>
+    <div class="kpi r"><div class="v">OOM → 451</div><div class="l">tok/s @64K: stock out of memory, Racgen 451.5 with 448 MiB KV</div></div>
   </div>
   <div class="tblwrap"><table class="tbl" id="btbl"></table></div>
-  <p class="note">The measured PHOTON peak KV (224.3 MiB at 32K) is the prefill peak, when KV⁽¹⁾ (64 MiB) and KV⁽²⁾ (160 MiB) coexist. After the RecGen discard in step 2, only the 160 MiB KV⁽²⁾ remains.</p>
+  <p class="note">The measured Racgen peak KV (224.3 MiB at 32K) is the prefill peak, when KV⁽¹⁾ (64 MiB) and KV⁽²⁾ (160 MiB) coexist. After the Racgen discard in step 2, only the 160 MiB KV⁽²⁾ remains.</p>
   <div class="warn"><b>Quality is not recovered yet.</b> WikiText-2 perplexity is 19.24 for stock Qwen3-1.7B, 2,198,143 for the converted model before distillation, and <b>479.2</b> after this 400-step proof of concept (total loss 27.65 → 13.37). The speed and memory gains are architectural and real. Matching stock quality needs a much longer distillation run.</div>
 </section>
 <footer>Sources: DESIGN.md (§1–4), runs/qwen3-1.7b-4x4/summary.json, conversion_report.json, distill_history.json. Static page, no external requests.</footer>
@@ -265,9 +265,9 @@ const fill=(v,a)=>`color-mix(in srgb,var(${v}) ${a}%,transparent)`;
 
 /* theme toggle */
 (function(){const modes=["auto","light","dark"];let i=0;
-  try{const s=localStorage.getItem("photon-theme");if(s&&modes.includes(s))i=modes.indexOf(s);}catch(e){}
+  try{const s=localStorage.getItem("racgen-theme");if(s&&modes.includes(s))i=modes.indexOf(s);}catch(e){}
   const apply=()=>{const m=modes[i];if(m==="auto")document.documentElement.removeAttribute("data-theme");else document.documentElement.setAttribute("data-theme",m);$("#themeBtn").textContent="Theme: "+m;};
-  apply();$("#themeBtn").onclick=()=>{i=(i+1)%3;apply();try{localStorage.setItem("photon-theme",modes[i]);}catch(e){}};})();
+  apply();$("#themeBtn").onclick=()=>{i=(i+1)%3;apply();try{localStorage.setItem("racgen-theme",modes[i]);}catch(e){}};})();
 
 /* ================= SECTION 1: scans ================= */
 const N=32, X0=26, CW=10.2;
@@ -287,7 +287,7 @@ function drawStock(k){
   const kv=k*114688;
   $("#s1as").innerHTML=`<span>KV <b>${(kv/1024).toFixed(0)} KiB</b></span><span>reads now <b>${k*28}</b> layer·tok</span><span>total reads <b>${(k*(k+1)/2*28)|0}</b></span>`;
 }
-function drawPhoton(k){
+function drawRacgen(k){
   const s=$("#s1b");s.innerHTML="";
   const g=Math.floor(k/16),c=Math.floor((k%16)/4),j=k%4;
   // level labels
@@ -319,7 +319,7 @@ function drawPhoton(k){
   el("text",{x:10,y:196,"font-size":10,style:"fill:var(--muted)"},s,`token ${k}: meta-block ${g}, sub-chunk ${c}, offset ${j}`);
   $("#s1bs").innerHTML=`<span>global KV <b>${(g*81920/1024).toFixed(0)} KiB</b></span><span>reads now <b>${j+2}</b> local + ${g} top</span><span>backbone steps <b>${g}</b></span>`;
 }
-function s1(k){$("#s1kl").textContent="token "+k;drawStock(k);drawPhoton(k);}
+function s1(k){$("#s1kl").textContent="token "+k;drawStock(k);drawRacgen(k);}
 $("#s1k").oninput=e=>s1(+e.target.value);
 let s1t=null;$("#s1play").onclick=()=>{if(s1t){clearInterval(s1t);s1t=null;$("#s1play").textContent="▶ Play";return;}
   $("#s1play").textContent="❚❚ Pause";let k=+$("#s1k").value;if(k>=31)k=-1;
@@ -330,8 +330,8 @@ s1(21);
 const MODS={
  tok:{t:"Tokens in → X⁽⁰⁾",c:"--muted",d:"t₁:T → X⁽⁰⁾ ∈ ℝ^{T×2048} from the pretrained <code>embed_tokens</code> (vocab 151,936)."},
  C1:{t:"𝒞⁽¹⁾ context chunker",c:"--enc",d:"Linear chunker: RMSNorm(W<sub>C</sub>·RMSNorm(concat of 4 vectors)). Maps 4×2048 = 8192 → 2048. Output A⁽¹⁾ ∈ ℝ^{T/4×2048}. Initialized as a block-mean."},
- F1:{t:"ℱ⁽¹⁾ causal encoder · 2 layers",c:"--enc",d:"Qwen3 layers [0, 1]: GQA with 16 Q heads and 8 KV heads, d<sub>h</sub> = 128, SwiGLU 6144, QK-norm. Runs over T/4 positions during prefill only. RecGen then discards KV⁽¹⁾."},
- C2:{t:"𝒞⁽²⁾ context chunker",c:"--enc",d:"4×2048 → 2048. A⁽²⁾ ∈ ℝ^{T/16×2048}, one vector per meta-block (B = 16 tokens). During RecGen the same chunker compresses decoded latents into Â⁽²⁾, which is the feedback loop."},
+ F1:{t:"ℱ⁽¹⁾ causal encoder · 2 layers",c:"--enc",d:"Qwen3 layers [0, 1]: GQA with 16 Q heads and 8 KV heads, d<sub>h</sub> = 128, SwiGLU 6144, QK-norm. Runs over T/4 positions during prefill only. Racgen then discards KV⁽¹⁾."},
+ C2:{t:"𝒞⁽²⁾ context chunker",c:"--enc",d:"4×2048 → 2048. A⁽²⁾ ∈ ℝ^{T/16×2048}, one vector per meta-block (B = 16 tokens). During Racgen the same chunker compresses decoded latents into Â⁽²⁾, which is the feedback loop."},
  F2:{t:"ℱ⁽²⁾ coarse backbone · 20 layers",c:"--bb",d:"Qwen3 layers [2 … 21]: frozen BF16 plus LoRA (r = 16) on q, k, v and o. This is the only global KV cache: 20 × 8 × 128 × 4 B = 80 KiB per meta-block, or 5,120 B per token. It runs once per 16 tokens."},
  sh:{t:"Causal right-shift",c:"--bb",d:"Meta-block g is conditioned on X<sub>g−1</sub>⁽²⁾ (tokens ≤ (g−1)B only). Block 1 uses the learned start latent X₀⁽²⁾."},
  U2:{t:"𝒰⁽²⁾ context converter",c:"--dec",d:"Linear(2048, 2·2048): one state becomes R₂ = 2 prefix vectors U ∈ ℝ^{2×2048}. Initialized as identity replication plus a small bias."},
@@ -358,15 +358,15 @@ const MODS={
   el("text",{x:359,y:48,"font-size":11,"text-anchor":"middle",style:"fill:var(--bb)"},sh,"right-shift: X_{g−1}⁽²⁾".replace("_{g−1}","g−1"));
   el("rect",{x:285,y:40,width:150,height:26,fill:"transparent"},sh);
   sh.addEventListener("click",()=>{$("#udet").innerHTML=`<h4 style="color:var(--bb)">${MODS.sh.t}</h4><p>${MODS.sh.d}</p>`;});
-  // RecGen feedback arrow G2 -> C2
+  // Racgen feedback arrow G2 -> C2
   el("path",{d:"M445,125 C400,125 330,125 277,125",stroke:"var(--red)","stroke-width":2,fill:"none","marker-end":"url(#ahr)","stroke-dasharray":"5 4"},g);
-  el("text",{x:361,y:117,"font-size":10,"text-anchor":"middle",style:"fill:var(--red)"},g,"RecGen: X̂⁽¹⁾ → 𝒞⁽²⁾");
+  el("text",{x:361,y:117,"font-size":10,"text-anchor":"middle",style:"fill:var(--red)"},g,"Racgen: X̂⁽¹⁾ → 𝒞⁽²⁾");
   el("text",{x:361,y:228,"font-size":10,"text-anchor":"middle",style:"fill:var(--muted)"},g,"local KV ≤ 5 slots,");
   el("text",{x:361,y:241,"font-size":10,"text-anchor":"middle",style:"fill:var(--muted)"},g,"freed per chunk");
   L.forEach(([id,y,sub])=>box(id,25,y,sub));R.forEach(([id,y,sub])=>box(id,445,y,sub));
 })();
 
-/* ================= SECTION 2: RecGen stepper ================= */
+/* ================= SECTION 2: Racgen stepper ================= */
 const RG={};
 (function(){
   const s=$("#rg");
@@ -436,9 +436,9 @@ const RG={};
 const CAP=[
  {h:"Overview",p:"The prompt is encoded bottom-up once. After that, each meta-block of 16 tokens costs one backbone step. Use the step buttons or <b>Next ▶</b>.",on:["labels","ptok","c1","l1","c2","l2","x0","shift","g2","lat","g1","gtok","fb","newcell","noreenc"],dimAll:true,mem:[0,0,0],red:false},
  {h:"Step 1: one-time prefill",p:"The prompt goes up the hierarchy once: tokens → 𝒞⁽¹⁾ → ℱ⁽¹⁾ (T/4 positions) → 𝒞⁽²⁾ → ℱ⁽²⁾ (T/16 positions). The result is X<sub>G</sub>⁽²⁾ plus the caches KV⁽¹⁾ and KV⁽²⁾. This is the measured peak: 224.3 MiB at 32K, against 3,591 MiB for stock.",on:["labels","ptok","c1","l1","c2","l2","x0"],mem:[64,160,0],red:false},
- {h:"Step 2: discard lower-encoder KV",p:"RecGen keeps <b>only KV⁽ᴸ⁾</b>. KV⁽¹⁾ is freed right away, because generation never calls ℱ⁽¹⁾ again. Global memory falls to 4·20·8·128·⌈T/16⌉ bytes, which is 160 MiB at 32K.",on:["labels","ptok","l1","l1x","l2","x0"],gone:["l1"],mem:[0,160,0],red:false},
+ {h:"Step 2: discard lower-encoder KV",p:"Racgen keeps <b>only KV⁽ᴸ⁾</b>. KV⁽¹⁾ is freed right away, because generation never calls ℱ⁽¹⁾ again. Global memory falls to 4·20·8·128·⌈T/16⌉ bytes, which is 160 MiB at 32K.",on:["labels","ptok","l1","l1x","l2","x0"],gone:["l1"],mem:[0,160,0],red:false},
  {h:"Step 3: top-down parallel meta-block decode",p:"X₂⁽²⁾ is right-shifted to condition meta-block 3. 𝒰⁽²⁾ and 𝒢⁽²⁾ decode 4 latents X̂⁽¹⁾ in a window of 5 slots. Then 4 copies of 𝒰⁽¹⁾ and 𝒢⁽¹⁾ run <b>in parallel</b>, so 16 tokens take only 4 local steps. The local KV is bounded at 320 KiB, O(1) in T.",on:["labels","l2","shift","g2","lat","g1","gtok","gtokO"],gone:["ptok"],mem:[0,160,0.3125],red:false,anim:true},
- {h:"Step 4: bottleneck feedback loop, with zero bottom-up re-encoding",p:"The decoded latents go back through the top chunker, X̂⁽¹⁾ → 𝒞⁽²⁾ → Â₃⁽²⁾ → STEP<sub>ℱ⁽²⁾</sub>. That appends one 80 KiB KV entry and produces X₃⁽²⁾ for meta-block 4. The generated tokens are <b>never</b> re-encoded through 𝒞⁽¹⁾ or ℱ⁽¹⁾. Theorem 1: if X̂⁽¹⁾ = X⁽¹⁾, RecGen matches HierGen exactly.",on:["labels","l2","lat","gtok","fb","newcell","noreenc"],gone:["ptok"],mem:[0,160.078,0],red:true}
+ {h:"Step 4: bottleneck feedback loop, with zero bottom-up re-encoding",p:"The decoded latents go back through the top chunker, X̂⁽¹⁾ → 𝒞⁽²⁾ → Â₃⁽²⁾ → STEP<sub>ℱ⁽²⁾</sub>. That appends one 80 KiB KV entry and produces X₃⁽²⁾ for meta-block 4. The generated tokens are <b>never</b> re-encoded through 𝒞⁽¹⁾ or ℱ⁽¹⁾. Theorem 1: if X̂⁽¹⁾ = X⁽¹⁾, Racgen matches HierGen exactly.",on:["labels","l2","lat","gtok","fb","newcell","noreenc"],gone:["ptok"],mem:[0,160.078,0],red:true}
 ];
 let s2step=0,s2anim=[],s2play=null;
 (function(){const st=$("#s2steps");CAP.forEach((c,i)=>{const b=document.createElement("button");b.textContent=i===0?"Overview":"Step "+i;b.onclick=()=>{stopPlay();setS2(i);};st.appendChild(b);});})();
@@ -465,8 +465,8 @@ function setS2(n){
   const cap=$("#s2cap");cap.className="caption"+(c.red?" red":"");cap.innerHTML=`<h4>${c.h}</h4><p>${c.p}</p>`;
   const [k1,k2,loc]=c.mem;const max=3584,w=v=>Math.max(v>0?0.4:0,v/max*100)+"%";
   $("#s2meter").innerHTML=`<span>Stock KV @32K</span><div class="bar"><i style="width:100%;background:var(--stock)"></i></div><span class="val">3,584 MiB</span>
-   <span>PHOTON global</span><div class="bar"><i style="width:${w(k1)};background:var(--enc)"></i><i style="width:${w(k2)};background:var(--bb)"></i></div><span class="val">${n===0?"—":(k1+k2).toFixed(k2%1?3:0)+" MiB"}</span>
-   <span>PHOTON local</span><div class="bar"><i style="width:${loc?0.6:0}%;background:var(--loc)"></i></div><span class="val">${loc?"320 KiB":"0 (freed)"}</span>`;
+   <span>Racgen global</span><div class="bar"><i style="width:${w(k1)};background:var(--enc)"></i><i style="width:${w(k2)};background:var(--bb)"></i></div><span class="val">${n===0?"—":(k1+k2).toFixed(k2%1?3:0)+" MiB"}</span>
+   <span>Racgen local</span><div class="bar"><i style="width:${loc?0.6:0}%;background:var(--loc)"></i></div><span class="val">${loc?"320 KiB":"0 (freed)"}</span>`;
 }
 function stopPlay(){if(s2play){clearInterval(s2play);s2play=null;$("#s2play").textContent="▶ Play all";}}
 $("#s2next").onclick=()=>{stopPlay();setS2(Math.min(4,s2step+1));};
@@ -498,8 +498,8 @@ function drawMx(){
    <span style="color:var(--loc)">■</span> ${sib} earlier sibling token${sib===1?"":"s"} not seen. They are generated <b>in parallel</b> from the same latent.<br>
    Future tokens s ≥ ${k}: <b>0 dependence</b>.</p>`;
   const is44=C1===4;
-  $("#cfgdet").innerHTML=is44?`<h4>(4,4) · B = 16 · our R9700 run</h4><p>The backbone runs once per 16 tokens. Qwen3 RecGen KV is 5,120 B/token, <b>22.4×</b> smaller than stock (0.625 GiB at 128K). Faster and leaner, but each token sees a coarser summary of the past.</p>`
-   :`<h4>(2,2) · B = 4 · quality-oriented</h4><p>The backbone runs once per 4 tokens. Qwen3 RecGen KV is 20,480 B/token, <b>5.6×</b> smaller than stock (2.5 GiB at 128K). Finer top-level context means fewer unseen siblings and better quality, at a lower speed and memory gain. The paper uses this as its quality ablation.</p>`;
+  $("#cfgdet").innerHTML=is44?`<h4>(4,4) · B = 16 · our R9700 run</h4><p>The backbone runs once per 16 tokens. Qwen3 Racgen KV is 5,120 B/token, <b>22.4×</b> smaller than stock (0.625 GiB at 128K). Faster and leaner, but each token sees a coarser summary of the past.</p>`
+   :`<h4>(2,2) · B = 4 · quality-oriented</h4><p>The backbone runs once per 4 tokens. Qwen3 Racgen KV is 20,480 B/token, <b>5.6×</b> smaller than stock (2.5 GiB at 128K). Finer top-level context means fewer unseen siblings and better quality, at a lower speed and memory gain. The paper uses this as its quality ablation.</p>`;
 }
 $("#c22").onclick=()=>{C1=2;C2=2;$("#c22").classList.add("on");$("#c44").classList.remove("on");drawMx();};
 $("#c44").onclick=()=>{C1=4;C2=4;$("#c44").classList.add("on");$("#c22").classList.remove("on");drawMx();};
@@ -514,7 +514,7 @@ drawMx();
    {id:"dec_1",a:24,b:27,c:"--dec",name:"𝒢⁽¹⁾  dec_1 · 4 L",sub:"layers [24 … 27] + TokenAdapter",y:30,h:58}];
   const ly=i=>350-i*11; // layer bar y (top)
   el("text",{x:110,y:16,"font-size":11,"text-anchor":"middle",style:"fill:var(--muted)"},s,"Qwen3-1.7B · 28 layers");
-  el("text",{x:565,y:16,"font-size":11,"text-anchor":"middle",style:"fill:var(--muted)"},s,"PHOTON-Qwen3-1.7B (4,4)");
+  el("text",{x:565,y:16,"font-size":11,"text-anchor":"middle",style:"fill:var(--muted)"},s,"Racgen-Qwen3-1.7B (4,4)");
   el("rect",{x:40,y:366,width:140,height:20,rx:4,fill:fill("--stock",25),stroke:"var(--stock)"},s);el("text",{x:110,y:380,"font-size":10,"text-anchor":"middle"},s,"embed_tokens");
   el("rect",{x:40,y:24,width:140,height:20,rx:4,fill:fill("--stock",25),stroke:"var(--stock)"},s);el("text",{x:110,y:38,"font-size":10,"text-anchor":"middle"},s,"norm + lm_head");
   groups.forEach(gp=>{
@@ -545,7 +545,7 @@ drawMx();
   s.innerHTML=`<defs><marker id="a4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="var(--muted)"/></marker></defs>`;
   box(10,8,130,44,"--stock","WikiText / text","input_ids t₁:T");
   box(200,4,170,48,"--stock","Teacher Qwen3-1.7B","frozen · z_T, H_T");
-  box(200,66,170,48,"--dec","PHOTON student","z_S, X̂⁽⁰⁾, X̂⁽ˡ⁾");
+  box(200,66,170,48,"--dec","Racgen student","z_S, X̂⁽⁰⁾, X̂⁽ˡ⁾");
   box(440,34,150,52,"--red","ℒ = CE + KL + hid + rec","τ = 2 · α = 0.3");
   box(620,34,90,52,"--bb","AdamW","LoRA + bridges + 𝒢");
   [[140,30,198,28],[140,30,198,90],[370,28,438,52],[370,90,438,70],[590,60,618,60]].forEach(([a,b,c,d])=>el("path",{d:`M${a},${b} L${c},${d}`,stroke:"var(--muted)","stroke-width":1.4,"marker-end":"url(#a4)"},s));
@@ -554,7 +554,7 @@ drawMx();
 (function(){
   const rows=[["2K",62.0,513.6,94.35,24.23,231.0,14.31,274.6,36742.6],["8K",43.3,512.4,475.57,38.05,903.0,56.31,49.1,9318.4],["16K",30.1,510.6,1135.56,56.78,1799.0,112.31,17.1,4655.2],["32K",19.0,493.2,2975.38,114.46,3591.0,224.31,5.4,2251.6],["64K",null,451.5,null,255.96,null,448.31,null,1031.2]];
   const f=(v,d=1)=>v==null?'<span style="color:var(--red)">OOM</span>':v.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d});
-  let h=`<tr><th>ctx</th><th>decode tok/s<br>stock → RecGen</th><th>TTFT ms<br>stock → RecGen</th><th>peak KV MiB<br>stock → RecGen</th><th>TPM<br>stock → RecGen</th></tr>`;
+  let h=`<tr><th>ctx</th><th>decode tok/s<br>stock → Racgen</th><th>TTFT ms<br>stock → Racgen</th><th>peak KV MiB<br>stock → Racgen</th><th>TPM<br>stock → Racgen</th></tr>`;
   rows.forEach(r=>{h+=`<tr><td>${r[0]}</td><td>${f(r[1])} → <b style="color:var(--dec)">${f(r[2])}</b></td><td>${f(r[3])} → <b>${f(r[4])}</b></td><td>${f(r[5])} → <b>${f(r[6])}</b></td><td>${f(r[7])} → <b style="color:var(--bb)">${f(r[8])}</b></td></tr>`;});
   $("#btbl").innerHTML=h;
 })();

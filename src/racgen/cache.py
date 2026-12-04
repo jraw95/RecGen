@@ -1,4 +1,4 @@
-"""KV-cache management and exact byte-level accounting for PHOTON."""
+"""KV-cache management and exact byte-level accounting for RACGEN."""
 
 from __future__ import annotations
 
@@ -227,10 +227,10 @@ class StackKVCache:
 
 @dataclass
 class HFHybridCacheAdapter:
-    """PHOTON cache protocol adapter wrapping a Hugging Face hybrid/SSM+Attention cache.
+    """RACGEN cache protocol adapter wrapping a Hugging Face hybrid/SSM+Attention cache.
 
     Starts with `inner=None` (so HF creates its native hybrid/dynamic cache on the first call),
-    stores the returned HF cache object, and implements PHOTON's `seq_len`, `nbytes()`, and
+    stores the returned HF cache object, and implements RACGEN's `seq_len`, `nbytes()`, and
     `reset()` contract including recurrent/conv states.
     """
 
@@ -267,10 +267,10 @@ EncoderCacheType = StackKVCache | HFHybridCacheAdapter | None
 
 
 @dataclass
-class PhotonKVCache:
-    """Hierarchical KV-cache manager for PHOTON (HierGen & RecGen).
+class RacgenKVCache:
+    """Hierarchical KV-cache manager for RACGEN (HierGen & Racgen).
 
-    In RecGen mode:
+    In Racgen mode:
       - `encoder_caches[0 .. L-2]` are explicitly discarded (None -> 0 bytes) immediately after
         prompt prefill.
       - Only `encoder_caches[L-1]` (top-level coarsest stream KV^(L)) persists and grows at
@@ -281,7 +281,7 @@ class PhotonKVCache:
     """
 
     num_levels: int
-    mode: Literal["recgen", "hiergen"] = "recgen"
+    mode: Literal["racgen", "hiergen"] = "racgen"
     encoder_caches: list[EncoderCacheType] = field(default_factory=list)
     active_local_bytes: int = 0
     peak_local_bytes: int = 0
@@ -292,9 +292,9 @@ class PhotonKVCache:
     def create(
         cls,
         encoder_layer_counts: tuple[int, ...],
-        mode: Literal["recgen", "hiergen"] = "recgen",
+        mode: Literal["racgen", "hiergen"] = "racgen",
         encoder_caches: list[EncoderCacheType] | None = None,
-    ) -> "PhotonKVCache":
+    ) -> "RacgenKVCache":
         if encoder_caches is not None:
             caches: list[EncoderCacheType] = list(encoder_caches)
         else:
@@ -302,7 +302,7 @@ class PhotonKVCache:
         return cls(num_levels=len(caches), mode=mode, encoder_caches=caches)
 
     def discard_lower_encoder_caches(self) -> None:
-        """Enforce RecGen invariant: discard encoder KV caches at levels 1..L-1."""
+        """Enforce Racgen invariant: discard encoder KV caches at levels 1..L-1."""
         for lvl_idx in range(self.num_levels - 1):
             if self.encoder_caches[lvl_idx] is not None:
                 self.encoder_caches[lvl_idx].reset()

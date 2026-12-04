@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photon-converter"
+version = "0.1.0"
+description = "Open PyTorch implementation of Fujitsu PHOTON (arXiv:2512.20687) + Transformer-to-PHOTON converter, distillation trainer, and long-context benchmark runtime"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2",
+    "numpy",
+    "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+hf = [
+    "transformers>=4.45",
+    "accelerate>=0.30",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

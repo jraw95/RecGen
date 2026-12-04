@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PHOTON Run Visualizer</title>
+<style>
+:root{
+  --bg:#0b0e14;--panel:#121722;--panel2:#171d2b;--line:#252d3f;--grid:#1d2433;
+  --text:#e6eaf2;--muted:#8a94a8;--faint:#5b6477;
+  --c-total:#e6eaf2;--c-ce:#4ea1ff;--c-kl:#f2a541;--c-hid:#3ecf8e;--c-rec:#c77dff;
+  --c-stock:#8a94a8;--c-hier:#4ea1ff;--c-recg:#3ecf8e;--c-lr:#f2a541;--c-prec:#c77dff;
+  --live:#3ecf8e;--done:#4ea1ff;--warn:#f2a541;--bad:#ff6b6b;
+  --s1:rgba(78,161,255,.07);--s2:rgba(242,165,65,.07);--s3:rgba(199,125,255,.08);
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:12px 18px;border-bottom:1px solid var(--line);background:#0d111a;position:sticky;top:0;z-index:5}
+header h1{font-size:15px;margin:0;letter-spacing:.06em;font-weight:700}
+header h1 span{color:var(--muted);font-weight:400;letter-spacing:0}
+select,button,input[type=range]{font:inherit;color:var(--text)}
+select,button{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:5px 9px;cursor:pointer}
+button.on{border-color:var(--done);color:var(--done)}
+.pill{font:700 11px var(--mono);padding:3px 8px;border-radius:99px;letter-spacing:.08em}
+.pill.LIVE{background:rgba(62,207,142,.15);color:var(--live);animation:pulse 2s infinite}
+.pill.COMPLETE{background:rgba(78,161,255,.15);color:var(--done)}
+.pill.STALLED,.pill.EMPTY{background:rgba(242,165,65,.15);color:var(--warn)}
+@keyframes pulse{50%{opacity:.55}}
+.spacer{flex:1}
+.meta{color:var(--muted);font-size:12px}
+main{padding:16px 18px;max-width:1500px;margin:0 auto}
+.kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-height:78px}
+.kpi .l{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.kpi .v{font:600 22px var(--mono);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .s{font-size:11.5px;color:var(--muted);margin-top:2px}
+.bar{height:4px;background:var(--grid);border-radius:2px;margin-top:6px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--done)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media(max-width:980px){.grid2{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:14px;min-width:0}
+.panel h2{font-size:13px;margin:0 0 8px;font-weight:600;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.panel h2 small{color:var(--muted);font-weight:400}
+.controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;margin:4px 0 2px}
+.legend label{display:flex;gap:5px;align-items:center;cursor:pointer;user-select:none}
+.legend i{width:12px;height:3px;border-radius:2px;display:inline-block}
+.legend label.off{opacity:.35}
+.chart{position:relative;width:100%}
+.chart svg{display:block;width:100%;overflow:visible}
+.tip{position:absolute;pointer-events:none;background:#0b0e14f0;border:1px solid var(--line);border-radius:6px;padding:6px 8px;font:12px var(--mono);white-space:nowrap;z-index:3;display:none}
+.tip b{color:var(--muted);font-weight:400}
+table{border-collapse:collapse;width:100%;font:12px var(--mono)}
+th,td{padding:5px 8px;border-bottom:1px solid var(--grid);text-align:right}
+th{color:var(--muted);font-weight:500;position:sticky;top:0;background:var(--panel)}
+th:first-child,td:first-child{text-align:left}
+td.oom{color:var(--bad)}
+.tablewrap{max-height:360px;overflow:auto}
+.empty{color:var(--faint);padding:30px;text-align:center;font-size:13px}
+.arch svg text{font-family:var(--mono)}
+.sources{font:11px var(--mono);color:var(--faint);margin-top:8px;word-break:break-all}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.seg button{border:0;border-radius:0;background:transparent;padding:4px 10px}
+.seg button.on{background:var(--panel2);color:var(--text)}
+.topnav{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.topnav a{padding:5px 12px;text-decoration:none;color:var(--muted);font-size:13px}
+.topnav a.on{background:var(--panel2);color:var(--text);font-weight:600}
+.topnav a:not(.on){color:#4ea1ff}
+</style>
+</head>
+<body>
+<header>
+  <h1>PHOTON <span>training &amp; benchmark visualizer</span></h1>
+  <nav class="topnav"><a href="/" class="on">Runs Dashboard</a><a href="/architecture">How PHOTON Works →</a></nav>
+  <select id="runSel" aria-label="Run"></select>
+  <span id="pill" class="pill">—</span>
+  <span class="meta" id="updated"></span>
+  <span class="spacer"></span>
+  <span class="meta" id="sysline"></span>
+  <button id="autoBtn" class="on" title="Refresh every 5 s">Auto-refresh 5s</button>
+  <button id="refreshBtn">↻</button>
+</header>
+<main>
+  <section class="kpis" id="kpis"></section>
+
+  <section class="panel">
+    <h2>Distillation <small id="lossSub"></small>
+      <span class="spacer"></span>
+      <span class="controls">
+        <span class="seg" id="viewSeg"><button data-v="loss" class="on">Losses</button><button data-v="sched">LR &amp; p_rec</button></span>
+        <label>Smoothing <input id="smooth" type="range" min="0" max="0.95" step="0.05" value="0"></label><span id="smoothV">0.00</span>
+        <label><input type="checkbox" id="logY"> log y</label>
+      </span>
+    </h2>
+    <div class="legend" id="lossLegend"></div>
+    <div class="chart" id="lossChart"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Benchmarks <small>Stock vs PHOTON HierGen vs PHOTON RecGen · measured on R9700</small></h2>
+    <div class="legend" id="benchLegend"></div>
+    <div class="grid2">
+      <div><div class="meta">Peak KV cache (MiB)</div><div class="chart" id="bKV"></div></div>
+      <div><div class="meta">Throughput per memory — TPM (tok/s/GiB, log)</div><div class="chart" id="bTPM"></div></div>
+      <div><div class="meta">Decode throughput (tok/s)</div><div class="chart" id="bDec"></div></div>
+      <div><div class="meta">Time to first token (ms)</div><div class="chart" id="bTTFT"></div></div>
+    </div>
+  </section>
+
+  <div class="grid2">
+    <section class="panel"><h2>Measured benchmark table</h2><div class="tablewrap" id="benchTable"></div></section>
+    <section class="panel"><h2>Analytical KV scaling <small>2K → 1M tokens</small></h2><div class="tablewrap" id="anaTable"></div></section>
+  </div>
+
+  <section class="panel arch">
+    <h2>Architecture &amp; layer split <small id="archSub"></small></h2>
+    <div id="arch"></div>
+  </section>
+  <div class="sources" id="sources"></div>
+</main>
+<script>
+"use strict";
+const $=s=>document.querySelector(s);
+const css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const fmt=(v,d=2)=>v==null||!isFinite(v)?"—":Math.abs(v)>=1e5?v.toExponential(2):Math.abs(v)>=100?v.toFixed(Math.min(d,1)):Math.abs(v)<1e-2&&v!==0?v.toExponential(2):v.toFixed(d);
+const fmtCtx=c=>c>=1048576?(c/1048576)+"M":c>=1024?(c/1024)+"K":String(c);
+const GiB=b=>b/1073741824;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const NS="http://www.w3.org/2000/svg";
+
+let state={run:null,data:null,auto:true,view:"loss",hidden:new Set(),timer:null};
+const LOSSES=[["total_loss","total","--c-total"],["ce_loss","ce","--c-ce"],["kl_loss","kl","--c-kl"],["hidden_loss","hidden","--c-hid"],["recursive_loss","recursive","--c-rec"]];
+const MODES=[["stock","Stock","--c-stock"],["hiergen","PHOTON HierGen","--c-hier"],["recgen","PHOTON RecGen","--c-recg"]];
+
+/* ---------- generic SVG line chart ---------- */
+function niceTicks(lo,hi,n=5){
+  if(!(hi>lo)){hi=lo+1}
+  const span=hi-lo,step0=Math.pow(10,Math.floor(Math.log10(span/n))),err=span/n/step0;
+  const step=step0*(err>=7.5?10:err>=3.5?5:err>=1.5?2:1);
+  const t=[];for(let v=Math.ceil(lo/step)*step;v<=hi+step*1e-9;v+=step)t.push(+v.toFixed(12));return t;
+}
+function el(tag,attrs,parent){const e=document.createElementNS(NS,tag);for(const k in attrs)e.setAttribute(k,attrs[k]);parent&&parent.appendChild(e);return e}
+/*
+ opts: {series:[{name,color,points:[[x,y]],axis:'y'|'y2',dash}], xLabels?:fn, xDomain?, logY, logY2, zones:[{x0,x1,fill,label,dashed}], height, xCat:[values] (categorical), yFmt, y2Fmt, tipFmt}
+*/
+function lineChart(host,opts){
+  host.innerHTML="";
+  const W=Math.max(320,host.clientWidth||600),H=opts.height||260;
+  const m={l:56,r:opts.series.some(s=>s.axis==="y2")?56:14,t:14,b:30};
+  const svg=el("svg",{viewBox:`0 0 ${W} ${H}`,height:H},host);
+  const tip=document.createElement("div");tip.className="tip";host.appendChild(tip);
+  const all=opts.series.filter(s=>s.points.length);
+  if(!all.length){host.innerHTML='<div class="empty">No data yet</div>';return}
+  const xs=all.flatMap(s=>s.points.map(p=>p[0]));
+  let x0=opts.xDomain?opts.xDomain[0]:Math.min(...xs),x1=opts.xDomain?opts.xDomain[1]:Math.max(...xs);
+  if(x1===x0){x1=x0+1}
+  const cat=opts.xCat;
+  const X=v=>cat? m.l+(cat.indexOf(v)+.5)*(W-m.l-m.r)/cat.length : m.l+(v-x0)/(x1-x0)*(W-m.l-m.r);
+  function yScale(axis,log){
+    const ys=all.filter(s=>(s.axis||"y")===axis).flatMap(s=>s.points.map(p=>p[1])).filter(v=>v!=null&&isFinite(v)&&(!log||v>0));
+    if(!ys.length)return null;
+    let lo=Math.min(...ys),hi=Math.max(...ys);
+    if(log){lo=Math.floor(Math.log10(lo));hi=Math.ceil(Math.log10(hi));if(hi===lo)hi++;}
+    else{const pad=(hi-lo)*.08||Math.abs(hi)*.1||1;lo=opts.zeroBase?Math.min(0,lo):lo-pad;hi=hi+pad;}
+    const f=v=>log? H-m.b-(Math.log10(v)-lo)/(hi-lo)*(H-m.t-m.b) : H-m.b-(v-lo)/(hi-lo)*(H-m.t-m.b);
+    const ticks=log? Array.from({length:hi-lo+1},(_,i)=>Math.pow(10,lo+i)) : niceTicks(lo,hi,5).filter(t=>t>=lo&&t<=hi);
+    return {f,ticks,log};
+  }
+  const Y=yScale("y",opts.logY),Y2=yScale("y2",opts.logY2);
+  // zones
+  for(const z of opts.zones||[]){
+    const a=Math.max(X(z.x0),m.l),b=Math.min(X(z.x1),W-m.r);if(b<=a)continue;
+    el("rect",{x:a,y:m.t,width:b-a,height:H-m.t-m.b,fill:z.fill},svg);
+    const t=el("text",{x:a+5,y:m.t+12,fill:css("--muted"),"font-size":10.5,opacity:z.dashed?.6:.9},svg);t.textContent=z.label;
+  }
+  // grid + axes
+  if(Y)for(const t of Y.ticks){const y=Y.f(t);el("line",{x1:m.l,x2:W-m.r,y1:y,y2:y,stroke:css("--grid")},svg);
+    const tx=el("text",{x:m.l-6,y:y+3.5,"text-anchor":"end",fill:css("--muted"),"font-size":10.5},svg);tx.textContent=(opts.yFmt||fmtTick)(t);}
+  if(Y2)for(const t of Y2.ticks){const tx=el("text",{x:W-m.r+6,y:Y2.f(t)+3.5,fill:css("--muted"),"font-size":10.5},svg);tx.textContent=(opts.y2Fmt||fmtTick)(t);}
+  const xt=cat?cat:niceTicks(x0,x1,8).filter(t=>t>=x0&&t<=x1);
+  for(const t of xt){const tx=el("text",{x:X(t),y:H-m.b+16,"text-anchor":"middle",fill:css("--muted"),"font-size":10.5},svg);tx.textContent=opts.xFmt?opts.xFmt(t):t;}
+  el("line",{x1:m.l,x2:W-m.r,y1:H-m.b,y2:H-m.b,stroke:css("--line")},svg);
+  if(opts.xTitle){const t=el("text",{x:W-m.r,y:H-2,"text-anchor":"end",fill:css("--faint"),"font-size":10},svg);t.textContent=opts.xTitle}
+  // series
+  for(const s of all){
+    const S=(s.axis==="y2"?Y2:Y);if(!S)continue;
+    const pts=s.points.filter(p=>p[1]!=null&&isFinite(p[1])&&(!S.log||p[1]>0));
+    if(pts.length>1)el("path",{d:pts.map((p,i)=>(i?"L":"M")+X(p[0]).toFixed(1)+","+S.f(p[1]).toFixed(1)).join(""),fill:"none",stroke:s.color,"stroke-width":s.width||2,"stroke-dasharray":s.dash||"","stroke-linejoin":"round",opacity:s.opacity||1},svg);
+    if(s.dots!==false&&pts.length<=40)for(const p of pts)el("circle",{cx:X(p[0]),cy:S.f(p[1]),r:3,fill:s.color},svg);
+    for(const p of s.points.filter(p=>p[2]==="OOM")){const xx=X(p[0]);const t=el("text",{x:xx,y:m.t+26,"text-anchor":"middle",fill:css("--bad"),"font-size":10.5,"font-weight":700},svg);t.textContent=s.short+" OOM";
+      el("line",{x1:xx,x2:xx,y1:m.t+30,y2:H-m.b,stroke:css("--bad"),"stroke-dasharray":"3 3",opacity:.6},svg);}
+  }
+  // hover
+  const cross=el("line",{y1:m.t,y2:H-m.b,stroke:css("--faint"),"stroke-dasharray":"3 3",visibility:"hidden"},svg);
+  const xsU=[...new Set(xs)].sort((a,b)=>a-b);
+  svg.addEventListener("mousemove",ev=>{
+    const r=svg.getBoundingClientRect(),px=(ev.clientX-r.left)*W/r.width;
+    let best=xsU[0],bd=1e9;for(const x of xsU){const d=Math.abs(X(x)-px);if(d<bd){bd=d;best=x}}
+    cross.setAttribute("x1",X(best));cross.setAttribute("x2",X(best));cross.setAttribute("visibility","visible");
+    const rows=all.map(s=>{const p=s.points.find(p=>p[0]===best);if(!p)return"";const v=p[2]==="OOM"?"OOM":(s.fmt||fmt)(p[1],4);
+      return `<div><span style="color:${s.color}">●</span> <b>${esc(s.name)}</b> ${v}</div>`}).join("");
+    tip.innerHTML=`<div style="color:var(--muted)">${opts.tipX?opts.tipX(best):esc(opts.xFmt?opts.xFmt(best):best)}</div>${rows}`;
+    tip.style.display="block";
+    const tx=(X(best)/W)*r.width;tip.style.left=(tx+(tx>r.width*.6?-tip.offsetWidth-12:12))+"px";tip.style.top="8px";
+  });
+  svg.addEventListener("mouseleave",()=>{tip.style.display="none";cross.setAttribute("visibility","hidden")});
+}
+function fmtTick(v){const a=Math.abs(v);if(a>=1e6)return(v/1e6).toFixed(a>=1e7?0:1)+"M";if(a>=1e3)return(v/1e3).toFixed(a>=1e4?0:1)+"k";if(a>0&&a<.01)return v.toExponential(0);return +v.toFixed(3)+""}
+
+/* ---------- data helpers ---------- */
+function ema(points,a){if(!a)return points;let s=null;return points.map(p=>{if(p[1]==null)return p;s=s==null?p[1]:a*s+(1-a)*p[1];return[p[0],s]})}
+function stageZones(hist,maxSteps){
+  const fills={1:css("--s1"),2:css("--s2"),3:css("--s3")};
+  const last=hist.length?hist[hist.length-1].step:0,out=[];
+  const add=(st,a,b,planned)=>{if(b>a)out.push({x0:a,x1:b,fill:planned?fills[st].replace(/[\d.]+\)$/,m=>(parseFloat(m)*.45)+")"):fills[st],label:planned?`Stage ${st} (planned)`:`Stage ${st}`,dashed:planned})};
+  if(maxSteps){ // trainer schedule: stage1 25%, stage2 next 55% → boundaries at 25% / 80%
+    const b=[[1,0,.25*maxSteps],[2,.25*maxSteps,.80*maxSteps],[3,.80*maxSteps,maxSteps]];
+    for(const[st,a,e]of b){const n=out.length;add(st,a,Math.min(e,last),false);add(st,Math.max(a,last),e,true);if(out.length-n===2){out[n].label=`Stage ${st} →`;out[n+1].label=""}}
+    return out;
+  }
+  let cur=null;
+  for(let i=0;i<hist.length;i++){const r=hist[i];if(r.stage==null)continue;
+    if(!cur||cur.st!==r.stage){const x0=cur?(hist[i-1].step+r.step)/2:0;if(cur)cur.x1=x0;cur={st:r.stage,x0,x1:r.step};out.push(cur)}else cur.x1=r.step}
+  return out.map(z=>({x0:z.x0,x1:z.x1,fill:fills[z.st],label:`Stage ${z.st}`}));
+}
+
+/* ---------- renderers ---------- */
+function kpi(l,v,s,bar){return `<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s||""}</div>${bar!=null?`<div class="bar"><i style="width:${Math.max(0,Math.min(100,bar))}%"></i></div>`:""}</div>`}
+function renderKPIs(d,sys){
+  const e=d.evals||{},rep=d.report||{},cur=d.current||{},B=d.bench||[];
+  const by=(m,c)=>B.find(r=>r.mode===m&&r.ctx===c&&!r.oom);
+  const ctxs=[...new Set(B.map(r=>r.ctx))].sort((a,b)=>a-b);
+  let bestKV=null,bestKVctx=null,bestTPM=null,bestTPMctx=null;
+  for(const c of ctxs){const s=by("stock",c);if(!s)continue;for(const m of["hiergen","recgen"]){const p=by(m,c);if(!p)continue;
+    const kr=s.peak_kv_mib/p.peak_kv_mib;if(isFinite(kr)&&(bestKV==null||kr>bestKV)){bestKV=kr;bestKVctx=`${fmtCtx(c)} ${m}`}
+    const tr=p.tpm_tok_s_per_gib/s.tpm_tok_s_per_gib;if(isFinite(tr)&&(bestTPM==null||tr>bestTPM)){bestTPM=tr;bestTPMctx=`${fmtCtx(c)} ${m}`}}}
+  const ana=d.analytical||[];const anaMax=ana.length?ana[ana.length-1]:null;
+  const trainPct=rep.total_params?100*rep.trainable_params/rep.total_params:null;
+  const gpu=(sys&&sys.gpus||[])[0];
+  const ramAvail=sys&&sys.ram_available,ramTot=sys&&sys.ram_total;
+  const ppl=v=>v==null?"—":v>=1e4?v.toExponential(2):v.toFixed(2);
+  const prog=d.max_steps&&cur.step!=null?100*cur.step/d.max_steps:null;
+  $("#kpis").innerHTML=[
+    kpi("Stock PPL",ppl(e.stock_ppl),"WikiText-2 teacher"),
+    kpi("PHOTON PPL pre → post",e.post_ppl!=null?`${ppl(e.pre_ppl)} → ${ppl(e.post_ppl)}`:ppl(e.pre_ppl),e.post_ppl!=null&&e.stock_ppl?`post / stock = ${(e.post_ppl/e.stock_ppl).toFixed(2)}×`:"pre-distill · post eval pending"),
+    kpi("Best KV reduction",bestKV?bestKV.toFixed(1)+"×":anaMax?anaMax.recgen_compression_ratio+"×":"—",bestKV?`measured @ ${bestKVctx}`:anaMax?`analytical @ ${fmtCtx(anaMax.context_len)}`:"bench pending"),
+    kpi("Peak TPM speedup",bestTPM?bestTPM.toFixed(1)+"×":"—",bestTPM?`vs stock @ ${bestTPMctx}`:"PHOTON bench pending"),
+    kpi("Trainable params",trainPct!=null?trainPct.toFixed(1)+"%":"—",rep.total_params?`${(rep.trainable_params/1e6).toFixed(0)}M / ${(rep.total_params/1e9).toFixed(2)}B · ${rep.lora_wrapped_modules} LoRA mods`:""),
+    kpi("Step / stage",cur.step!=null?`${cur.step}${d.max_steps?"/"+d.max_steps:""}`:"—",cur.stage!=null?`stage ${cur.stage} · p_rec ${fmt(cur.recgen_prob)} · lr ${fmt(cur.lr)}${cur.elapsed_s?` · ${Math.round(cur.elapsed_s/60)} min`:""}`:"",prog),
+    kpi("R9700 VRAM used",gpu?`${GiB(gpu.vram_used).toFixed(1)} GiB`:"—",gpu?`of ${GiB(gpu.vram_total).toFixed(1)} · ${gpu.card} · busy ${gpu.busy_pct??"?"}%${cur.vram_gb?` · trainer ${cur.vram_gb} G`:""}`:"",gpu?100*gpu.vram_used/gpu.vram_total:null),
+    kpi("Host RAM available",ramAvail?`${GiB(ramAvail).toFixed(1)} GiB`:"—",ramAvail&&GiB(ramAvail)<4?"<span style='color:var(--bad)'>below 4 GiB floor</span>":`of ${GiB(ramTot).toFixed(1)} · /proc/meminfo`,ramAvail?100*(1-ramAvail/ramTot):null),
+  ].join("");
+  $("#sysline").textContent=gpu?`VRAM ${GiB(gpu.vram_used).toFixed(1)}G · RAM free ${GiB(ramAvail).toFixed(1)}G`:"";
+}
+
+function legend(host,items,toggle){
+  host.innerHTML=items.map(([k,n,c])=>`<label data-k="${k}" class="${state.hidden.has(k)?"off":""}"><i style="background:${css(c)}"></i>${n}</label>`).join("");
+  if(toggle)host.querySelectorAll("label").forEach(l=>l.onclick=()=>{const k=l.dataset.k;state.hidden.has(k)?state.hidden.delete(k):state.hidden.add(k);renderLoss()});
+}
+function renderLoss(){
+  const d=state.data;if(!d)return;
+  const H=d.history||[],a=+$("#smooth").value;$("#smoothV").textContent=a.toFixed(2);
+  const zones=stageZones(H,d.max_steps);
+  const xDomain=[0,Math.max(d.max_steps||0,H.length?H[H.length-1].step:1)];
+  $("#lossSub").textContent=H.length?`${H.length} points · last step ${H[H.length-1].step}${d.max_steps?" of "+d.max_steps:""}`:"no history yet";
+  if(state.view==="loss"){
+    legend($("#lossLegend"),LOSSES,true);
+    lineChart($("#lossChart"),{height:320,xDomain,zones,logY:$("#logY").checked,xTitle:"step",
+      series:LOSSES.filter(([k])=>!state.hidden.has(k)).map(([k,n,c])=>({name:n,color:css(c),points:ema(H.map(r=>[r.step,r[k]]),a),width:k==="total_loss"?2.5:1.8})),
+      tipX:x=>{const r=H.find(r=>r.step===x);return `step ${x}${r?` · stage ${r.stage} · p_rec ${fmt(r.recgen_prob)}`:""}`}});
+  }else{
+    legend($("#lossLegend"),[["lr","learning rate (left)","--c-lr"],["recgen_prob","recgen_prob (right)","--c-prec"]],false);
+    lineChart($("#lossChart"),{height:320,xDomain,zones,xTitle:"step",y2Fmt:v=>v.toFixed(2),
+      series:[{name:"lr",color:css("--c-lr"),points:H.map(r=>[r.step,r.lr]),fmt:v=>v.toExponential(2)},
+              {name:"recgen_prob",color:css("--c-prec"),axis:"y2",points:H.map(r=>[r.step,r.recgen_prob])}]});
+  }
+}
+function renderBench(){
+  const d=state.data,B=d.bench||[];
+  legend($("#benchLegend"),MODES,false);
+  const ctxs=[...new Set(B.map(r=>r.ctx))].sort((a,b)=>a-b);
+  const mk=(key,o={})=>({xCat:ctxs,xFmt:fmtCtx,height:230,tipX:c=>`context ${fmtCtx(c)} (${c})`,...o,
+    series:MODES.map(([m,n,c])=>({name:n,short:n.replace("PHOTON ",""),color:css(c),points:B.filter(r=>r.mode===m).map(r=>r.oom?[r.ctx,null,"OOM"]:[r.ctx,r[key]])}))});
+  if(!B.length){for(const id of["#bKV","#bTPM","#bDec","#bTTFT"])$(id).innerHTML='<div class="empty">Benchmarks run after distillation finishes</div>';}
+  else{
+    lineChart($("#bKV"),mk("peak_kv_mib",{zeroBase:true}));
+    lineChart($("#bTPM"),mk("tpm_tok_s_per_gib",{logY:true}));
+    lineChart($("#bDec"),mk("decode_tok_per_s",{zeroBase:true}));
+    lineChart($("#bTTFT"),mk("ttft_ms",{zeroBase:true}));
+  }
+  // measured table
+  const name=m=>(MODES.find(x=>x[0]===m)||[0,m])[1];
+  $("#benchTable").innerHTML=B.length?`<table><tr><th>Mode</th><th>Ctx</th><th>TTFT ms</th><th>Decode tok/s</th><th>Peak KV MiB</th><th>KV B/tok</th><th>TPM</th><th>KV vs stock</th></tr>${
+    B.map(r=>{const s=B.find(x=>x.mode==="stock"&&x.ctx===r.ctx&&!x.oom);const red=s&&!r.oom&&r.mode!=="stock"?(s.peak_kv_mib/r.peak_kv_mib).toFixed(1)+"×":"";
+      return r.oom?`<tr><td>${name(r.mode)}</td><td>${fmtCtx(r.ctx)}</td><td class="oom" colspan="6">OOM on R9700</td></tr>`
+      :`<tr><td style="color:${css(MODES.find(x=>x[0]===r.mode)?.[2]||"--text")}">${name(r.mode)}</td><td>${fmtCtx(r.ctx)}</td><td>${fmt(r.ttft_ms,1)}</td><td>${fmt(r.decode_tok_per_s,1)}</td><td>${fmt(r.peak_kv_mib,2)}</td><td>${r.kv_bytes_per_token!=null?Math.round(r.kv_bytes_per_token).toLocaleString("en-US"):"—"}</td><td>${fmt(r.tpm_tok_s_per_gib,1)}</td><td>${red}</td></tr>`}).join("")}</table>`
+    :'<div class="empty">No benchmark rows yet</div>';
+  const A=d.analytical||[];
+  $("#anaTable").innerHTML=A.length?`<table><tr><th>Context</th><th>Stock MiB</th><th>HierGen MiB</th><th>RecGen MiB</th><th>RecGen ×</th><th>Local O(1) KiB</th></tr>${
+    A.map(r=>`<tr><td>${fmtCtx(r.context_len)}</td><td>${fmt(r.stock_mib,1)}</td><td>${fmt(r.photon_hiergen_mib,2)}</td><td>${fmt(r.photon_recgen_mib,2)}</td><td style="color:var(--c-recg)">${r.recgen_compression_ratio}×</td><td>${fmt(r.local_o1_kib,1)}</td></tr>`).join("")}</table>`
+    :'<div class="empty">Written to summary.json at the end of the run</div>';
+}
+
+function renderArch(){
+  const d=state.data,rep=d.report,cfg=d.config,host=$("#arch");
+  if(!rep&&!cfg){host.innerHTML='<div class="empty">No conversion_report.json / photon_config.json</div>';return}
+  const map=(rep&&rep.layer_mapping)||{};
+  const chunks=(cfg&&cfg.chunk_sizes)||[];
+  const encs=(cfg&&cfg.encoders)||[],decs=(cfg&&cfg.decoders)||[];
+  const nE=Math.max(encs.length,(rep&&rep.encoder_layer_counts||[]).length),nD=Math.max(decs.length,(rep&&rep.decoder_layer_counts||[]).length);
+  const rng=a=>a&&a.length?(a.length>1?`L${a[0]}–${a[a.length-1]}`:`L${a[0]}`):"";
+  $("#archSub").textContent=rep?`${rep.source_architecture} · ${rep.source_num_layers} source layers · meta-block ${rep.meta_block_size} · chunks ${chunks.join("×")}`:"";
+  const W=Math.max(640,host.clientWidth||900),Hh=300;
+  host.innerHTML="";const svg=el("svg",{viewBox:`0 0 ${W} ${Hh}`,height:Hh,style:"width:100%"},host);
+  const defs=el("defs",{},svg);const mk=el("marker",{id:"ar",viewBox:"0 0 10 10",refX:9,refY:5,markerWidth:7,markerHeight:7,orient:"auto"},defs);el("path",{d:"M0,0L10,5L0,10z",fill:css("--muted")},mk);
+  const box=(x,y,w,h,title,lines,color,badge)=>{
+    el("rect",{x,y,width:w,height:h,rx:8,fill:css("--panel2"),stroke:color,"stroke-width":1.6},svg);
+    const t=el("text",{x:x+w/2,y:y+18,"text-anchor":"middle",fill:color,"font-size":12.5,"font-weight":700},svg);t.textContent=title;
+    lines.forEach((l,i)=>{const s=el("text",{x:x+w/2,y:y+35+i*14,"text-anchor":"middle",fill:css("--muted"),"font-size":10.5},svg);s.textContent=l});
+    if(badge){el("rect",{x:x+w-46,y:y-9,width:42,height:17,rx:8,fill:css("--c-kl")},svg);const b=el("text",{x:x+w-25,y:y+3,"text-anchor":"middle",fill:"#111","font-size":10,"font-weight":700},svg);b.textContent=badge}
+  };
+  const arrow=(x1,y1,x2,y2,lab)=>{el("path",{d:`M${x1},${y1}L${x2},${y2}`,stroke:css("--muted"),"stroke-width":1.4,fill:"none","marker-end":"url(#ar)"},svg);
+    if(lab){const t=el("text",{x:(x1+x2)/2+4,y:(y1+y2)/2-5,"text-anchor":"middle",fill:css("--faint"),"font-size":10},svg);t.textContent=lab}};
+  // columns: tokens | enc_1..enc_{n-1} | coarsest enc_n (backbone) | dec_n..dec_1 | logits
+  const stages=[{kind:"io",title:"tokens",lines:["T positions"]}];
+  let factor=1;
+  for(let i=1;i<=nE;i++){
+    const spec=encs[i-1]||{},layers=map["enc_"+i]||[];
+    const last=i===nE;
+    stages.push({kind:last?"backbone":"enc",title:last?`enc_${i} · backbone`:`enc_${i}`,lines:[`${rng(layers)} (${layers.length||spec.num_layers||"?"} layers)`,`res T/${factor} · d=${spec.hidden_size||"?"}`,`GQA ${spec.num_attention_heads||"?"}/${spec.num_key_value_heads||"?"} heads`],lab:i>1?`chunk ×${chunks[i-2]||"?"}`:"",badge:last&&rep&&rep.lora_wrapped_modules?"LoRA":null});
+    if(i<=chunks.length)factor*=chunks[i-1]||1;
+  }
+  for(let i=nD;i>=1;i--){
+    const spec=decs[i-1]||{},layers=map["dec_"+i]||[];
+    const fIn=chunks.slice(0,i-1).reduce((a,b)=>a*b,1);
+    stages.push({kind:"dec",title:`dec_${i} · local`,lines:[`${rng(layers)} (${layers.length||spec.num_layers||"?"} layers)`,`→ res T/${fIn} · ×${chunks[i-1]||"?"} parallel`,`ctx ≤ ${spec.max_position_embeddings||"?"}`],lab:i===nD?"top-down":"expand"});
+  }
+  stages.push({kind:"io",title:"logits",lines:[`vocab ${cfg?cfg.vocab_size:"?"}`],lab:""});
+  const n=stages.length,gap=22,bw=Math.min(170,(W-20-gap*(n-1))/n);
+  const colors={io:css("--muted"),enc:css("--c-ce"),backbone:css("--c-kl"),dec:css("--c-hid")};
+  const totalW=n*bw+(n-1)*gap,ox=(W-totalW)/2;
+  stages.forEach((s,i)=>{
+    const x=ox+i*(bw+gap);const isB=s.kind==="backbone";const y=isB?40:s.kind==="enc"?70:s.kind==="dec"?70:100;const h=isB?140:s.kind==="io"?60:110;
+    box(x,y,bw,h,s.title,s.lines,colors[s.kind],s.badge);
+    if(i>0){arrow(x-gap+1,155,x-2,155,"")}
+  });
+  // band labels
+  const lab=(x,y,t,c)=>{const e=el("text",{x,y,"text-anchor":"middle",fill:c,"font-size":11,"font-weight":600},svg);e.textContent=t};
+  const encMid=ox+(1+nE/2)*(bw+gap)-gap/2-bw/2+bw/2;
+  lab(ox+(1+(nE-1)/2)*(bw+gap)+bw/2,215,"▲ bottom-up encoders (chunk & compress)",css("--c-ce"));
+  lab(ox+(nE+1+(nD-1)/2)*(bw+gap)+bw/2,215,"▼ top-down parallel local decoders",css("--c-hid"));
+  if(rep){const t=el("text",{x:W/2,y:250,"text-anchor":"middle",fill:css("--muted"),"font-size":11.5},svg);
+    t.textContent=`total ${(rep.total_params/1e9).toFixed(3)}B · trainable ${(rep.trainable_params/1e6).toFixed(1)}M · frozen ${(rep.frozen_params/1e6).toFixed(1)}M · LoRA-wrapped modules ${rep.lora_wrapped_modules} · MoE frozen ${rep.moe_frozen_params}`;}
+  // source layer strip
+  if(rep&&rep.source_num_layers){
+    const N=rep.source_num_layers,sx=40,sw=W-80,cw=sw/N,y=268;
+    const owner={};for(const k in map)for(const l of map[k])owner[l]=k;
+    for(let l=0;l<N;l++){const k=owner[l]||"";const c=k.startsWith("enc_"+nE)?colors.backbone:k.startsWith("enc")?colors.enc:k.startsWith("dec")?colors.dec:css("--faint");
+      const r=el("rect",{x:sx+l*cw+.5,y,width:cw-1,height:14,rx:2,fill:c,opacity:.8},svg);const ti=el("title",{},r);ti.textContent=`source layer ${l} → ${k}`;}
+    const t=el("text",{x:sx,y:y+26,fill:css("--faint"),"font-size":9.5},svg);t.textContent=`source layers 0…${N-1} → PHOTON modules (hover)`;
+  }
+}
+
+function render(sys){
+  const d=state.data;if(!d)return;
+  const p=$("#pill");p.textContent=d.status;p.className="pill "+d.status;
+  $("#updated").textContent=d.last_update?`data updated ${ago(d.last_update)}`:"";
+  renderKPIs(d,sys);renderLoss();renderBench();renderArch();
+  $("#sources").textContent="sources: "+(d.sources||[]).map(s=>s.split("/").slice(-1)[0]).join(" · ");
+}
+function ago(t){const s=Math.max(0,Date.now()/1000-t);return s<90?Math.round(s)+" s ago":s<5400?Math.round(s/60)+" min ago":(s/3600).toFixed(1)+" h ago"}
+
+let lastSys=null;
+async function loadRuns(){
+  const r=await fetch("api/runs").then(r=>r.json());
+  const sel=$("#runSel"),prev=state.run||new URLSearchParams(location.hash.slice(1)).get("run");
+  sel.innerHTML=r.runs.map(x=>`<option value="${esc(x.name)}">${esc(x.name)} — ${x.status}${x.step!=null?` · step ${x.step}`:""}</option>`).join("");
+  const pick=r.runs.find(x=>x.name===prev)||r.runs.find(x=>x.n_history||x.n_bench)||r.runs[0];
+  if(pick){sel.value=pick.name;state.run=pick.name}
+}
+async function refresh(){
+  if(!state.run)await loadRuns();
+  if(!state.run)return;
+  try{
+    const [d,sys]=await Promise.all([fetch("api/run/"+encodeURIComponent(state.run)).then(r=>r.json()),fetch("api/system").then(r=>r.json())]);
+    state.data=d;lastSys=sys;render(sys);
+  }catch(e){$("#updated").textContent="fetch failed: "+e}
+}
+function schedule(){clearInterval(state.timer);if(state.auto)state.timer=setInterval(async()=>{await loadRuns().catch(()=>{});refresh()},5000)}
+$("#runSel").onchange=e=>{state.run=e.target.value;location.hash="run="+encodeURIComponent(state.run);refresh()};
+$("#autoBtn").onclick=e=>{state.auto=!state.auto;e.target.classList.toggle("on",state.auto);e.target.textContent=state.auto?"Auto-refresh 5s":"Auto-refresh off";schedule()};
+$("#refreshBtn").onclick=()=>{loadRuns().then(refresh)};
+$("#smooth").oninput=renderLoss;$("#logY").onchange=renderLoss;
+document.querySelectorAll("#viewSeg button").forEach(b=>b.onclick=()=>{state.view=b.dataset.v;document.querySelectorAll("#viewSeg button").forEach(x=>x.classList.toggle("on",x===b));renderLoss()});
+let rz;addEventListener("resize",()=>{clearTimeout(rz);rz=setTimeout(()=>render(lastSys),150)});
+loadRuns().then(refresh);schedule();
+</script>
+</body>
+</html>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RACGEN training & benchmark visualizer — stdlib-only, CPU-only, read-only.
+"""RecGen training & benchmark visualizer — stdlib-only, CPU-only, read-only.
 
 Never imports torch or touches the GPU driver; VRAM is read from amdgpu sysfs.
 """
@@ -17,15 +17,15 @@ from urllib.parse import unquote, urlparse
 ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "runs"
 INDEX = Path(__file__).resolve().parent / "index.html"
-ARCH = ROOT / "docs" / "racgen_flow.html"
-HOST = os.environ.get("RACGEN_VIZ_HOST", "0.0.0.0")
-PORT = int(os.environ.get("RACGEN_VIZ_PORT", "8775"))
+ARCH = ROOT / "docs" / "recgen_flow.html"
+HOST = os.environ.get("RECGEN_VIZ_HOST", "0.0.0.0")
+PORT = int(os.environ.get("RECGEN_VIZ_PORT", "8775"))
 LIVE_WINDOW_S = 15 * 60
 MAX_LOG_BYTES = 8 * 1024 * 1024
 
 # Extra live logs per run (task logs written outside the run dir).
 EXTRA_LOGS: dict[str, list[str]] = {}
-_extra_env = os.environ.get("RACGEN_VIZ_EXTRA_LOGS")  # "run=/path,run2=/path2"
+_extra_env = os.environ.get("RECGEN_VIZ_EXTRA_LOGS")  # "run=/path,run2=/path2"
 if _extra_env:
     for item in _extra_env.split(","):
         if "=" in item:
@@ -77,7 +77,7 @@ def norm_mode(m: str) -> str:
     m = (m or "").lower()
     if m in ("vanilla", "stock", "teacher"):
         return "stock"
-    return "hiergen" if "hier" in m else "racgen" if "rec" in m or "racgen" in m else m
+    return "hiergen" if "hier" in m else "recgen" if "rec" in m else m
 
 
 def parse_log(text: str) -> dict:
@@ -93,7 +93,7 @@ def parse_log(text: str) -> dict:
                 step = int(g[0])
                 max_steps = int(g[1])
                 hist[step] = {
-                    "step": step, "stage": int(g[2]), "racgen_prob": fnum(g[3]), "lr": fnum(g[4]),
+                    "step": step, "stage": int(g[2]), "recgen_prob": fnum(g[3]), "lr": fnum(g[4]),
                     "total_loss": fnum(g[5]), "ce_loss": fnum(g[6]), "kl_loss": fnum(g[7]),
                     "hidden_loss": fnum(g[8]), "recursive_loss": fnum(g[9]),
                     "vram_gb": fnum(g[10]), "ram_avail_gb": fnum(g[11]),
@@ -140,7 +140,7 @@ def load_run(name: str) -> dict | None:
     if not d.is_dir() or "/" in name or name.startswith("."):
         return None
     report = read_json(d / "conversion_report.json")
-    config = read_json(d / "racgen_config.json")
+    config = read_json(d / "recgen_config.json")
     summary = read_json(d / "summary.json")
     ckpt_meta = read_json(d / "checkpoints" / "latest.meta.json")
 
@@ -216,8 +216,8 @@ def load_run(name: str) -> dict | None:
 
     evals = {
         "stock_ppl": (summary or {}).get("stock_wikitext2_ppl", log_evals.get("stock_ppl")),
-        "pre_ppl": (summary or {}).get("racgen_pre_distill_ppl", log_evals.get("pre_ppl")),
-        "post_ppl": (summary or {}).get("racgen_post_distill_ppl", log_evals.get("post_ppl")),
+        "pre_ppl": (summary or {}).get("recgen_pre_distill_ppl", log_evals.get("pre_ppl")),
+        "post_ppl": (summary or {}).get("recgen_post_distill_ppl", log_evals.get("post_ppl")),
     }
     max_steps = (summary or {}).get("max_steps") or log_max
 
@@ -311,7 +311,7 @@ def clean(o):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "RacgenViz/1.0"
+    server_version = "RecGenViz/1.0"
 
     def log_message(self, fmt, *args):  # quiet
         pass
@@ -357,7 +357,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
-    print(f"RACGEN viz on http://{HOST}:{PORT}  (runs: {RUNS})", flush=True)
+    print(f"RecGen viz on http://{HOST}:{PORT}  (runs: {RUNS})", flush=True)
     srv.serve_forever()
 
 

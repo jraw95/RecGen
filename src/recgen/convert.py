@@ -1,4 +1,4 @@
-"""Transformer -> RACGEN model converter, weight transplant, and MoE/hybrid hooks."""
+"""Transformer -> RecGen model converter, weight transplant, and MoE/hybrid hooks."""
 
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from racgen.cache import HFHybridCacheAdapter
-from racgen.config import LoRAConfig, RacgenConfig, TransformerBlockConfig
-from racgen.layers import CausalTransformerStack, LoRALinear, RMSNorm, TransformerBlock
-from racgen.model import RacgenModel, VanillaCausalLM
+from recgen.cache import HFHybridCacheAdapter
+from recgen.config import LoRAConfig, RecGenConfig, TransformerBlockConfig
+from recgen.layers import CausalTransformerStack, LoRALinear, RMSNorm, TransformerBlock
+from recgen.model import RecGenModel, VanillaCausalLM
 
 
 @dataclass
@@ -43,7 +43,7 @@ class MoEFreezePolicy:
 
 @dataclass
 class ConversionSpec:
-    """Specification controlling how a pretrained Transformer is mapped into RACGEN."""
+    """Specification controlling how a pretrained Transformer is mapped into RecGen."""
 
     chunk_sizes: tuple[int, ...] = (4, 4)
     converter_prefix_lengths: tuple[int, ...] | None = None
@@ -55,7 +55,7 @@ class ConversionSpec:
     freeze_lm_head: bool = True
     recursive_loss_weight: float = 0.3
     use_token_feedback: bool = False
-    grounded_l1_racgen: bool = False
+    grounded_l1_recgen: bool = False
     boundary_biased_chunker: bool = False
     unfreeze_top_norm: bool = True
     clone_hybrid_backbone: bool = True
@@ -196,7 +196,7 @@ def _copy_native_block(dst: TransformerBlock, src: TransformerBlock) -> None:
 
 @torch.no_grad()
 def _copy_hf_decoder_layer(dst: TransformerBlock, src_layer: nn.Module) -> None:
-    """Copy a Hugging Face LLaMA/Qwen2/Qwen3 decoder layer into a native Racgen TransformerBlock."""
+    """Copy a Hugging Face LLaMA/Qwen2/Qwen3 decoder layer into a native RecGen TransformerBlock."""
     dst.input_layernorm.weight.copy_(src_layer.input_layernorm.weight)
     dst.post_attention_layernorm.weight.copy_(src_layer.post_attention_layernorm.weight)
 
@@ -217,7 +217,7 @@ def _copy_hf_decoder_layer(dst: TransformerBlock, src_layer: nn.Module) -> None:
 
 
 def apply_freeze_and_lora(
-    racgen: RacgenModel,
+    recgen: RecGenModel,
     spec: ConversionSpec,
 ) -> tuple[int, int]:
     """Apply LoRA to coarse backbone F^(L) and enforce dense/MoE parameter freezing.
@@ -225,7 +225,7 @@ def apply_freeze_and_lora(
     Returns:
         (lora_wrapped_count, moe_frozen_param_count)
     """
-    top_enc = racgen.encoders[-1]
+    top_enc = recgen.encoders[-1]
     lora_wrapped = 0
     if spec.lora.enabled:
         if spec.lora.rank <= 0:
@@ -250,17 +250,17 @@ def apply_freeze_and_lora(
             top_norm.weight.requires_grad_(True)
 
     if spec.freeze_embeddings:
-        for p in racgen.dec_embed.parameters():
+        for p in recgen.dec_embed.parameters():
             p.requires_grad_(False)
-        for p in racgen.enc_embed.parameters():
+        for p in recgen.enc_embed.parameters():
             p.requires_grad_(False)
     if spec.freeze_lm_head:
-        for p in racgen.lm_head.parameters():
+        for p in recgen.lm_head.parameters():
             p.requires_grad_(False)
 
     moe_frozen = 0
     if spec.moe_freeze_policy.enabled:
-        for name, param in racgen.named_parameters():
+        for name, param in recgen.named_parameters():
             if spec.moe_freeze_policy.train_router_gates and (
                 name.endswith(".gate.weight") or ".router." in name
             ):
@@ -273,21 +273,21 @@ def apply_freeze_and_lora(
 
 
 def _build_report(
-    racgen: RacgenModel,
+    recgen: RecGenModel,
     source_architecture: str,
     source_num_layers: int,
     layer_mapping: dict[str, list[int]],
     lora_wrapped: int,
     moe_frozen: int,
 ) -> ConversionReport:
-    total = sum(p.numel() for p in racgen.parameters())
-    trainable = sum(p.numel() for p in racgen.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in recgen.parameters())
+    trainable = sum(p.numel() for p in recgen.parameters() if p.requires_grad)
     return ConversionReport(
         source_architecture=source_architecture,
         source_num_layers=source_num_layers,
-        meta_block_size=racgen.meta_block_size,
-        encoder_layer_counts=tuple(e.num_layers for e in racgen.config.encoders),
-        decoder_layer_counts=tuple(d.num_layers for d in racgen.config.decoders),
+        meta_block_size=recgen.meta_block_size,
+        encoder_layer_counts=tuple(e.num_layers for e in recgen.config.encoders),
+        decoder_layer_counts=tuple(d.num_layers for d in recgen.config.decoders),
         layer_mapping=layer_mapping,
         lora_wrapped_modules=lora_wrapped,
         total_params=total,
@@ -300,8 +300,8 @@ def _build_report(
 def convert_from_toy_transformer(
     teacher: VanillaCausalLM,
     spec: ConversionSpec | None = None,
-) -> tuple[RacgenModel, ConversionReport]:
-    """Convert a native `VanillaCausalLM` into a weight-transplanted `RacgenModel`."""
+) -> tuple[RecGenModel, ConversionReport]:
+    """Convert a native `VanillaCausalLM` into a weight-transplanted `RecGenModel`."""
     spec = spec or ConversionSpec()
     src_cfg = teacher.block_cfg
     enc_counts, dec_counts = spec.resolve_layer_split(src_cfg.num_layers)
@@ -345,7 +345,7 @@ def convert_from_toy_transformer(
         for i, n_l in enumerate(dec_counts)
     )
 
-    p_cfg = RacgenConfig(
+    p_cfg = RecGenConfig(
         vocab_size=teacher.vocab_size,
         chunk_sizes=spec.chunk_sizes,
         converter_prefix_lengths=prefix_lengths,
@@ -358,7 +358,7 @@ def convert_from_toy_transformer(
         tie_encoder_decoder_embeddings=True,
         use_token_adapter=True,
         use_token_feedback=spec.use_token_feedback,
-        grounded_l1_racgen=spec.grounded_l1_racgen,
+        grounded_l1_recgen=spec.grounded_l1_recgen,
         recursive_loss_weight=spec.recursive_loss_weight,
         rms_norm_eps=src_cfg.rms_norm_eps,
         lora=spec.lora,
@@ -366,45 +366,45 @@ def convert_from_toy_transformer(
         source_model_name="VanillaCausalLM",
     )
 
-    racgen = RacgenModel(p_cfg).to(
+    recgen = RecGenModel(p_cfg).to(
         device=teacher.embed_tokens.weight.device, dtype=teacher.embed_tokens.weight.dtype
     )
 
     layer_mapping = _compute_layer_assignments(src_cfg.num_layers, enc_counts, dec_counts)
 
     with torch.no_grad():
-        racgen.dec_embed.weight.copy_(teacher.embed_tokens.weight)
+        recgen.dec_embed.weight.copy_(teacher.embed_tokens.weight)
         if not p_cfg.tie_word_embeddings:
-            racgen.lm_head.weight.copy_(teacher.lm_head.weight)
+            recgen.lm_head.weight.copy_(teacher.lm_head.weight)
         if isinstance(teacher.model.norm, nn.Module) and hasattr(teacher.model.norm, "weight"):
-            racgen.final_norm.weight.copy_(teacher.model.norm.weight)
+            recgen.final_norm.weight.copy_(teacher.model.norm.weight)
 
         for lvl_idx in range(L):
-            enc_stack: CausalTransformerStack = racgen.encoders[lvl_idx]  # type: ignore[assignment]
+            enc_stack: CausalTransformerStack = recgen.encoders[lvl_idx]  # type: ignore[assignment]
             for dst_i, src_i in enumerate(layer_mapping[f"enc_{lvl_idx + 1}"]):
                 _copy_native_block(enc_stack.layers[dst_i], teacher.model.layers[src_i])
 
-            dec_stack: CausalTransformerStack = racgen.decoders[lvl_idx]  # type: ignore[assignment]
+            dec_stack: CausalTransformerStack = recgen.decoders[lvl_idx]  # type: ignore[assignment]
             for dst_i, src_i in enumerate(layer_mapping[f"dec_{lvl_idx + 1}"]):
                 _copy_native_block(dec_stack.layers[dst_i], teacher.model.layers[src_i])
 
-    racgen.init_bridges_manifold_preserving(boundary_biased=spec.boundary_biased_chunker)
-    lora_wrapped, moe_frozen = apply_freeze_and_lora(racgen, spec)
+    recgen.init_bridges_manifold_preserving(boundary_biased=spec.boundary_biased_chunker)
+    lora_wrapped, moe_frozen = apply_freeze_and_lora(recgen, spec)
     report = _build_report(
-        racgen,
+        recgen,
         source_architecture="VanillaCausalLM",
         source_num_layers=src_cfg.num_layers,
         layer_mapping=layer_mapping,
         lora_wrapped=lora_wrapped,
         moe_frozen=moe_frozen,
     )
-    return racgen, report
+    return recgen, report
 
 
 class HFHybridBackboneWrapper(nn.Module):
     """Adapter wrapping a Hugging Face hybrid/MoE text model (Qwen3.5, Qwen4-35B-A3B) as F^(L).
 
-    Allows RACGEN to treat a pretrained hybrid DeltaNet + Full-Attention + MoE stack as the
+    Allows RecGen to treat a pretrained hybrid DeltaNet + Full-Attention + MoE stack as the
     coarsest context encoder F^(L) without re-implementing custom SSM/MoE kernels, while
     supporting native HF hybrid caches (`HFHybridCacheAdapter`), LoRA injection, and eval-mode
     isolation for frozen base weights.
@@ -542,8 +542,8 @@ def _extract_hf_text_config(hf_cfg: Any) -> Any:
 def convert_from_hf_causal_lm(
     hf_model: nn.Module,
     spec: ConversionSpec | None = None,
-) -> tuple[RacgenModel, ConversionReport]:
-    """Convert a Hugging Face CausalLM (Qwen3, Qwen2, LLaMA) into a native `RacgenModel`.
+) -> tuple[RecGenModel, ConversionReport]:
+    """Convert a Hugging Face CausalLM (Qwen3, Qwen2, LLaMA) into a native `RecGenModel`.
 
     For hybrid models (Qwen3.5 / Qwen4 with linear_attention / MoE layers), wraps the pretrained
     text backbone inside `HFHybridBackboneWrapper` as coarsest F^(L) and applies `MoEFreezePolicy`.
@@ -580,12 +580,12 @@ def convert_from_hf_causal_lm(
             rope_type = rope_scaling.get("rope_type") or rope_scaling.get("type")
         if rope_type not in (None, "default"):
             raise ValueError(
-                f"Unsupported non-default RoPE scaling '{rope_type}' for native RACGEN stack conversion."
+                f"Unsupported non-default RoPE scaling '{rope_type}' for native RecGen stack conversion."
             )
         hidden_act = getattr(txt_cfg, "hidden_act", "silu")
         if hidden_act not in (None, "silu"):
             raise ValueError(
-                f"Unsupported hidden_act '{hidden_act}' for native RACGEN SwiGLU stack (expected 'silu')."
+                f"Unsupported hidden_act '{hidden_act}' for native RecGen SwiGLU stack (expected 'silu')."
             )
 
     rope_theta = float(
@@ -641,7 +641,7 @@ def convert_from_hf_causal_lm(
         for i, n_l in enumerate(dec_counts)
     )
 
-    p_cfg = RacgenConfig(
+    p_cfg = RecGenConfig(
         vocab_size=vocab_size,
         chunk_sizes=spec.chunk_sizes,
         converter_prefix_lengths=prefix_lengths,
@@ -654,7 +654,7 @@ def convert_from_hf_causal_lm(
         tie_encoder_decoder_embeddings=True,
         use_token_adapter=True,
         use_token_feedback=spec.use_token_feedback,
-        grounded_l1_racgen=spec.grounded_l1_racgen,
+        grounded_l1_recgen=spec.grounded_l1_recgen,
         recursive_loss_weight=spec.recursive_loss_weight,
         rms_norm_eps=rms_eps,
         lora=spec.lora,
@@ -671,7 +671,7 @@ def convert_from_hf_causal_lm(
     else:
         top_override = None
 
-    racgen = RacgenModel(p_cfg, top_encoder_override=top_override).to(
+    recgen = RecGenModel(p_cfg, top_encoder_override=top_override).to(
         device=ref_param.device, dtype=ref_param.dtype
     )
 
@@ -684,33 +684,33 @@ def convert_from_hf_causal_lm(
         layer_mapping = _compute_layer_assignments(num_layers, enc_counts, dec_counts)
 
     with torch.no_grad():
-        racgen.dec_embed.weight.copy_(inner.embed_tokens.weight)
+        recgen.dec_embed.weight.copy_(inner.embed_tokens.weight)
         if not tie_emb and hasattr(hf_model, "lm_head") and hf_model.lm_head is not None:
-            racgen.lm_head.weight.copy_(hf_model.lm_head.weight)
+            recgen.lm_head.weight.copy_(hf_model.lm_head.weight)
         if hasattr(inner, "norm") and hasattr(inner.norm, "weight"):
-            _copy_hf_final_norm(racgen.final_norm, inner.norm)
+            _copy_hf_final_norm(recgen.final_norm, inner.norm)
 
         if not is_hybrid:
             for lvl_idx in range(L):
-                enc_stack: CausalTransformerStack = racgen.encoders[lvl_idx]  # type: ignore[assignment]
+                enc_stack: CausalTransformerStack = recgen.encoders[lvl_idx]  # type: ignore[assignment]
                 for dst_i, src_i in enumerate(layer_mapping[f"enc_{lvl_idx + 1}"]):
                     _copy_hf_decoder_layer(enc_stack.layers[dst_i], inner.layers[src_i])
 
-                dec_stack: CausalTransformerStack = racgen.decoders[lvl_idx]  # type: ignore[assignment]
+                dec_stack: CausalTransformerStack = recgen.decoders[lvl_idx]  # type: ignore[assignment]
                 for dst_i, src_i in enumerate(layer_mapping[f"dec_{lvl_idx + 1}"]):
                     _copy_hf_decoder_layer(dec_stack.layers[dst_i], inner.layers[src_i])
 
-    racgen.init_bridges_manifold_preserving(boundary_biased=spec.boundary_biased_chunker)
-    lora_wrapped, moe_frozen = apply_freeze_and_lora(racgen, spec)
+    recgen.init_bridges_manifold_preserving(boundary_biased=spec.boundary_biased_chunker)
+    lora_wrapped, moe_frozen = apply_freeze_and_lora(recgen, spec)
     report = _build_report(
-        racgen,
+        recgen,
         source_architecture=str(model_type),
         source_num_layers=num_layers,
         layer_mapping=layer_mapping,
         lora_wrapped=lora_wrapped,
         moe_frozen=moe_frozen,
     )
-    return racgen, report
+    return recgen, report
 
 
 def inspect_hf_model(model_dir_or_config: str | Path | dict[str, Any]) -> dict[str, Any]:
@@ -743,7 +743,7 @@ def inspect_hf_model(model_dir_or_config: str | Path | dict[str, Any]) -> dict[s
         top_full_attn = num_full_attn
     else:
         top_full_attn = enc_counts[-1]
-    racgen_bpt_4x4 = (top_full_attn * 2 * num_kv_heads * head_dim * 2) / 16.0
+    recgen_bpt_4x4 = (top_full_attn * 2 * num_kv_heads * head_dim * 2) / 16.0
 
     return {
         "model_type": model_type,
@@ -760,8 +760,8 @@ def inspect_hf_model(model_dir_or_config: str | Path | dict[str, Any]) -> dict[s
         "recommended_backbone_mode": "hf_hybrid" if is_hybrid else "native",
         "recommended_split_4x4": {"encoder_layers": enc_counts, "decoder_layers": dec_counts},
         "stock_kv_bytes_per_token_bf16": stock_bpt,
-        "racgen_4x4_racgen_kv_bytes_per_token_bf16": racgen_bpt_4x4,
-        "kv_reduction_ratio_4x4": stock_bpt / max(racgen_bpt_4x4, 1.0),
+        "recgen_4x4_recgen_kv_bytes_per_token_bf16": recgen_bpt_4x4,
+        "kv_reduction_ratio_4x4": stock_bpt / max(recgen_bpt_4x4, 1.0),
         "stock_128k_kv_gib": stock_bpt * 131_072 / (1024**3),
-        "racgen_4x4_128k_kv_gib": racgen_bpt_4x4 * 131_072 / (1024**3),
+        "recgen_4x4_128k_kv_gib": recgen_bpt_4x4 * 131_072 / (1024**3),
     }

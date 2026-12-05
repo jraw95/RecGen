@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "racgen"
+name = "recgen"
 version = "0.1.0"
-description = "Open PyTorch implementation of hierarchical generation (arXiv:2512.20687) + Transformer-to-Racgen converter, distillation trainer, and long-context benchmark runtime"
+description = "Open PyTorch implementation of hierarchical generation (arXiv:2512.20687) + Transformer-to-RecGen converter, distillation trainer, and long-context benchmark runtime"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

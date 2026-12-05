@@ -1,4 +1,4 @@
-"""Strict zero-future-leakage causality tests for RACGEN."""
+"""Strict zero-future-leakage causality tests for RecGen."""
 
 from __future__ import annotations
 
@@ -6,15 +6,15 @@ import unittest
 
 import torch
 
-from racgen.config import RacgenConfig
-from racgen.model import RacgenModel
+from recgen.config import RecGenConfig
+from recgen.model import RecGenModel
 
 
-class TestRacgenCausality(unittest.TestCase):
+class TestRecGenCausality(unittest.TestCase):
     def _assert_perturbation_causal(self, chunk_sizes: tuple[int, ...], seq_len: int) -> None:
         torch.manual_seed(42)
-        cfg = RacgenConfig.toy(vocab_size=64, hidden_size=32, intermediate_size=64, chunk_sizes=chunk_sizes)
-        model = RacgenModel(cfg)
+        cfg = RecGenConfig.toy(vocab_size=64, hidden_size=32, intermediate_size=64, chunk_sizes=chunk_sizes)
+        model = RecGenModel(cfg)
         model.eval()
 
         base_ids = torch.randint(0, cfg.vocab_size, (1, seq_len))
@@ -61,8 +61,8 @@ class TestRacgenCausality(unittest.TestCase):
     def test_sibling_subchunk_independence(self) -> None:
         """Within a meta-block, sibling sub-chunks decode in parallel with zero cross-chunk leakage."""
         torch.manual_seed(7)
-        cfg = RacgenConfig.toy(vocab_size=64, hidden_size=32, intermediate_size=64, chunk_sizes=(4, 4))
-        model = RacgenModel(cfg)
+        cfg = RecGenConfig.toy(vocab_size=64, hidden_size=32, intermediate_size=64, chunk_sizes=(4, 4))
+        model = RecGenModel(cfg)
         model.eval()
 
         # Meta-block 1 is tokens [0..15]; Meta-block 2 is tokens [16..31] split into 4 chunks of 4:
@@ -85,8 +85,8 @@ class TestRacgenCausality(unittest.TestCase):
     def test_gradient_zero_future_leakage(self) -> None:
         """Autograd Jacobian check: d(logits[k]) / d(embeddings[s]) == 0 for all s >= k."""
         torch.manual_seed(123)
-        cfg = RacgenConfig.toy(vocab_size=32, hidden_size=24, intermediate_size=48, chunk_sizes=(2, 2))
-        model = RacgenModel(cfg)
+        cfg = RecGenConfig.toy(vocab_size=32, hidden_size=24, intermediate_size=48, chunk_sizes=(2, 2))
+        model = RecGenModel(cfg)
         model.eval()
 
         ids = torch.randint(0, cfg.vocab_size, (1, 16))

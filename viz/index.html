@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Racgen Run Visualizer</title>
+<title>RecGen Run Visualizer</title>
 <style>
 :root{
   --bg:#0b0e14;--panel:#121722;--panel2:#171d2b;--line:#252d3f;--grid:#1d2433;
@@ -71,8 +71,8 @@ td.oom{color:var(--bad)}
 </head>
 <body>
 <header>
-  <h1>Racgen <span>training &amp; benchmark visualizer</span></h1>
-  <nav class="topnav"><a href="/" class="on">Runs Dashboard</a><a href="/architecture">How Racgen Works →</a></nav>
+  <h1>RecGen <span>training &amp; benchmark visualizer</span></h1>
+  <nav class="topnav"><a href="/" class="on">Runs Dashboard</a><a href="/architecture">How RecGen Works →</a></nav>
   <select id="runSel" aria-label="Run"></select>
   <span id="pill" class="pill">—</span>
   <span class="meta" id="updated"></span>
@@ -98,7 +98,7 @@ td.oom{color:var(--bad)}
   </section>
 
   <section class="panel">
-    <h2>Benchmarks <small>Stock vs Racgen HierGen vs Racgen recursive · measured on R9700</small></h2>
+    <h2>Benchmarks <small>Stock vs RecGen HierGen vs RecGen recursive · measured on R9700</small></h2>
     <div class="legend" id="benchLegend"></div>
     <div class="grid2">
       <div><div class="meta">Peak KV cache (MiB)</div><div class="chart" id="bKV"></div></div>
@@ -131,7 +131,7 @@ const NS="http://www.w3.org/2000/svg";
 
 let state={run:null,data:null,auto:true,view:"loss",hidden:new Set(),timer:null};
 const LOSSES=[["total_loss","total","--c-total"],["ce_loss","ce","--c-ce"],["kl_loss","kl","--c-kl"],["hidden_loss","hidden","--c-hid"],["recursive_loss","recursive","--c-rec"]];
-const MODES=[["stock","Stock","--c-stock"],["hiergen","Racgen HierGen","--c-hier"],["racgen","Racgen recursive","--c-recg"]];
+const MODES=[["stock","Stock","--c-stock"],["hiergen","RecGen HierGen","--c-hier"],["recgen","RecGen recursive","--c-recg"]];
 
 /* ---------- generic SVG line chart ---------- */
 function niceTicks(lo,hi,n=5){
@@ -232,7 +232,7 @@ function renderKPIs(d,sys){
   const by=(m,c)=>B.find(r=>r.mode===m&&r.ctx===c&&!r.oom);
   const ctxs=[...new Set(B.map(r=>r.ctx))].sort((a,b)=>a-b);
   let bestKV=null,bestKVctx=null,bestTPM=null,bestTPMctx=null;
-  for(const c of ctxs){const s=by("stock",c);if(!s)continue;for(const m of["hiergen","racgen"]){const p=by(m,c);if(!p)continue;
+  for(const c of ctxs){const s=by("stock",c);if(!s)continue;for(const m of["hiergen","recgen"]){const p=by(m,c);if(!p)continue;
     const kr=s.peak_kv_mib/p.peak_kv_mib;if(isFinite(kr)&&(bestKV==null||kr>bestKV)){bestKV=kr;bestKVctx=`${fmtCtx(c)} ${m}`}
     const tr=p.tpm_tok_s_per_gib/s.tpm_tok_s_per_gib;if(isFinite(tr)&&(bestTPM==null||tr>bestTPM)){bestTPM=tr;bestTPMctx=`${fmtCtx(c)} ${m}`}}}
   const ana=d.analytical||[];const anaMax=ana.length?ana[ana.length-1]:null;
@@ -243,11 +243,11 @@ function renderKPIs(d,sys){
   const prog=d.max_steps&&cur.step!=null?100*cur.step/d.max_steps:null;
   $("#kpis").innerHTML=[
     kpi("Stock PPL",ppl(e.stock_ppl),"WikiText-2 teacher"),
-    kpi("Racgen PPL pre → post",e.post_ppl!=null?`${ppl(e.pre_ppl)} → ${ppl(e.post_ppl)}`:ppl(e.pre_ppl),e.post_ppl!=null&&e.stock_ppl?`post / stock = ${(e.post_ppl/e.stock_ppl).toFixed(2)}×`:"pre-distill · post eval pending"),
-    kpi("Best KV reduction",bestKV?bestKV.toFixed(1)+"×":anaMax?anaMax.racgen_compression_ratio+"×":"—",bestKV?`measured @ ${bestKVctx}`:anaMax?`analytical @ ${fmtCtx(anaMax.context_len)}`:"bench pending"),
-    kpi("Peak TPM speedup",bestTPM?bestTPM.toFixed(1)+"×":"—",bestTPM?`vs stock @ ${bestTPMctx}`:"Racgen bench pending"),
+    kpi("RecGen PPL pre → post",e.post_ppl!=null?`${ppl(e.pre_ppl)} → ${ppl(e.post_ppl)}`:ppl(e.pre_ppl),e.post_ppl!=null&&e.stock_ppl?`post / stock = ${(e.post_ppl/e.stock_ppl).toFixed(2)}×`:"pre-distill · post eval pending"),
+    kpi("Best KV reduction",bestKV?bestKV.toFixed(1)+"×":anaMax?anaMax.recgen_compression_ratio+"×":"—",bestKV?`measured @ ${bestKVctx}`:anaMax?`analytical @ ${fmtCtx(anaMax.context_len)}`:"bench pending"),
+    kpi("Peak TPM speedup",bestTPM?bestTPM.toFixed(1)+"×":"—",bestTPM?`vs stock @ ${bestTPMctx}`:"RecGen bench pending"),
     kpi("Trainable params",trainPct!=null?trainPct.toFixed(1)+"%":"—",rep.total_params?`${(rep.trainable_params/1e6).toFixed(0)}M / ${(rep.total_params/1e9).toFixed(2)}B · ${rep.lora_wrapped_modules} LoRA mods`:""),
-    kpi("Step / stage",cur.step!=null?`${cur.step}${d.max_steps?"/"+d.max_steps:""}`:"—",cur.stage!=null?`stage ${cur.stage} · p_rec ${fmt(cur.racgen_prob)} · lr ${fmt(cur.lr)}${cur.elapsed_s?` · ${Math.round(cur.elapsed_s/60)} min`:""}`:"",prog),
+    kpi("Step / stage",cur.step!=null?`${cur.step}${d.max_steps?"/"+d.max_steps:""}`:"—",cur.stage!=null?`stage ${cur.stage} · p_rec ${fmt(cur.recgen_prob)} · lr ${fmt(cur.lr)}${cur.elapsed_s?` · ${Math.round(cur.elapsed_s/60)} min`:""}`:"",prog),
     kpi("R9700 VRAM used",gpu?`${GiB(gpu.vram_used).toFixed(1)} GiB`:"—",gpu?`of ${GiB(gpu.vram_total).toFixed(1)} · ${gpu.card} · busy ${gpu.busy_pct??"?"}%${cur.vram_gb?` · trainer ${cur.vram_gb} G`:""}`:"",gpu?100*gpu.vram_used/gpu.vram_total:null),
     kpi("Host RAM available",ramAvail?`${GiB(ramAvail).toFixed(1)} GiB`:"—",ramAvail&&GiB(ramAvail)<4?"<span style='color:var(--bad)'>below 4 GiB floor</span>":`of ${GiB(ramTot).toFixed(1)} · /proc/meminfo`,ramAvail?100*(1-ramAvail/ramTot):null),
   ].join("");
@@ -268,12 +268,12 @@ function renderLoss(){
     legend($("#lossLegend"),LOSSES,true);
     lineChart($("#lossChart"),{height:320,xDomain,zones,logY:$("#logY").checked,xTitle:"step",
       series:LOSSES.filter(([k])=>!state.hidden.has(k)).map(([k,n,c])=>({name:n,color:css(c),points:ema(H.map(r=>[r.step,r[k]]),a),width:k==="total_loss"?2.5:1.8})),
-      tipX:x=>{const r=H.find(r=>r.step===x);return `step ${x}${r?` · stage ${r.stage} · p_rec ${fmt(r.racgen_prob)}`:""}`}});
+      tipX:x=>{const r=H.find(r=>r.step===x);return `step ${x}${r?` · stage ${r.stage} · p_rec ${fmt(r.recgen_prob)}`:""}`}});
   }else{
-    legend($("#lossLegend"),[["lr","learning rate (left)","--c-lr"],["racgen_prob","racgen_prob (right)","--c-prec"]],false);
+    legend($("#lossLegend"),[["lr","learning rate (left)","--c-lr"],["recgen_prob","recgen_prob (right)","--c-prec"]],false);
     lineChart($("#lossChart"),{height:320,xDomain,zones,xTitle:"step",y2Fmt:v=>v.toFixed(2),
       series:[{name:"lr",color:css("--c-lr"),points:H.map(r=>[r.step,r.lr]),fmt:v=>v.toExponential(2)},
-              {name:"racgen_prob",color:css("--c-prec"),axis:"y2",points:H.map(r=>[r.step,r.racgen_prob])}]});
+              {name:"recgen_prob",color:css("--c-prec"),axis:"y2",points:H.map(r=>[r.step,r.recgen_prob])}]});
   }
 }
 function renderBench(){
@@ -281,7 +281,7 @@ function renderBench(){
   legend($("#benchLegend"),MODES,false);
   const ctxs=[...new Set(B.map(r=>r.ctx))].sort((a,b)=>a-b);
   const mk=(key,o={})=>({xCat:ctxs,xFmt:fmtCtx,height:230,tipX:c=>`context ${fmtCtx(c)} (${c})`,...o,
-    series:MODES.map(([m,n,c])=>({name:n,short:n.replace("Racgen ",""),color:css(c),points:B.filter(r=>r.mode===m).map(r=>r.oom?[r.ctx,null,"OOM"]:[r.ctx,r[key]])}))});
+    series:MODES.map(([m,n,c])=>({name:n,short:n.replace("RecGen ",""),color:css(c),points:B.filter(r=>r.mode===m).map(r=>r.oom?[r.ctx,null,"OOM"]:[r.ctx,r[key]])}))});
   if(!B.length){for(const id of["#bKV","#bTPM","#bDec","#bTTFT"])$(id).innerHTML='<div class="empty">Benchmarks run after distillation finishes</div>';}
   else{
     lineChart($("#bKV"),mk("peak_kv_mib",{zeroBase:true}));
@@ -297,14 +297,14 @@ function renderBench(){
       :`<tr><td style="color:${css(MODES.find(x=>x[0]===r.mode)?.[2]||"--text")}">${name(r.mode)}</td><td>${fmtCtx(r.ctx)}</td><td>${fmt(r.ttft_ms,1)}</td><td>${fmt(r.decode_tok_per_s,1)}</td><td>${fmt(r.peak_kv_mib,2)}</td><td>${r.kv_bytes_per_token!=null?Math.round(r.kv_bytes_per_token).toLocaleString("en-US"):"—"}</td><td>${fmt(r.tpm_tok_s_per_gib,1)}</td><td>${red}</td></tr>`}).join("")}</table>`
     :'<div class="empty">No benchmark rows yet</div>';
   const A=d.analytical||[];
-  $("#anaTable").innerHTML=A.length?`<table><tr><th>Context</th><th>Stock MiB</th><th>HierGen MiB</th><th>Racgen MiB</th><th>Racgen ×</th><th>Local O(1) KiB</th></tr>${
-    A.map(r=>`<tr><td>${fmtCtx(r.context_len)}</td><td>${fmt(r.stock_mib,1)}</td><td>${fmt(r.racgen_hiergen_mib,2)}</td><td>${fmt(r.racgen_recursive_mib,2)}</td><td style="color:var(--c-recg)">${r.racgen_compression_ratio}×</td><td>${fmt(r.local_o1_kib,1)}</td></tr>`).join("")}</table>`
+  $("#anaTable").innerHTML=A.length?`<table><tr><th>Context</th><th>Stock MiB</th><th>HierGen MiB</th><th>RecGen MiB</th><th>RecGen ×</th><th>Local O(1) KiB</th></tr>${
+    A.map(r=>`<tr><td>${fmtCtx(r.context_len)}</td><td>${fmt(r.stock_mib,1)}</td><td>${fmt(r.recgen_hiergen_mib,2)}</td><td>${fmt(r.recgen_recursive_mib,2)}</td><td style="color:var(--c-recg)">${r.recgen_compression_ratio}×</td><td>${fmt(r.local_o1_kib,1)}</td></tr>`).join("")}</table>`
     :'<div class="empty">Written to summary.json at the end of the run</div>';
 }
 
 function renderArch(){
   const d=state.data,rep=d.report,cfg=d.config,host=$("#arch");
-  if(!rep&&!cfg){host.innerHTML='<div class="empty">No conversion_report.json / racgen_config.json</div>';return}
+  if(!rep&&!cfg){host.innerHTML='<div class="empty">No conversion_report.json / recgen_config.json</div>';return}
   const map=(rep&&rep.layer_mapping)||{};
   const chunks=(cfg&&cfg.chunk_sizes)||[];
   const encs=(cfg&&cfg.encoders)||[],decs=(cfg&&cfg.decoders)||[];
@@ -358,7 +358,7 @@ function renderArch(){
     const owner={};for(const k in map)for(const l of map[k])owner[l]=k;
     for(let l=0;l<N;l++){const k=owner[l]||"";const c=k.startsWith("enc_"+nE)?colors.backbone:k.startsWith("enc")?colors.enc:k.startsWith("dec")?colors.dec:css("--faint");
       const r=el("rect",{x:sx+l*cw+.5,y,width:cw-1,height:14,rx:2,fill:c,opacity:.8},svg);const ti=el("title",{},r);ti.textContent=`source layer ${l} → ${k}`;}
-    const t=el("text",{x:sx,y:y+26,fill:css("--faint"),"font-size":9.5},svg);t.textContent=`source layers 0…${N-1} → Racgen modules (hover)`;
+    const t=el("text",{x:sx,y:y+26,fill:css("--faint"),"font-size":9.5},svg);t.textContent=`source layers 0…${N-1} → RecGen modules (hover)`;
   }
 }
 

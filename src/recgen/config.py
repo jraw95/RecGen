@@ -1,4 +1,4 @@
-"""Configuration dataclasses and KV-cache math helpers for RACGEN."""
+"""Configuration dataclasses and KV-cache math helpers for RecGen."""
 
 from __future__ import annotations
 
@@ -88,8 +88,8 @@ class LoRAConfig:
 
 
 @dataclass
-class RacgenConfig:
-    """Full configuration for an L-level RACGEN hierarchical language model.
+class RecGenConfig:
+    """Full configuration for an L-level RecGen hierarchical language model.
 
     Level convention (matching arXiv:2512.20687):
       - `num_levels` = L >= 1.
@@ -111,7 +111,7 @@ class RacgenConfig:
     tie_encoder_decoder_embeddings: bool = True
     use_token_adapter: bool = False
     use_token_feedback: bool = False
-    grounded_l1_racgen: bool = False
+    grounded_l1_recgen: bool = False
     recursive_loss_weight: float = 0.3
     rms_norm_eps: float = 1e-6
     lora: LoRAConfig = field(default_factory=LoRAConfig)
@@ -135,7 +135,7 @@ class RacgenConfig:
 
         L = len(self.chunk_sizes)
         if L < 1:
-            raise ValueError("RACGEN requires at least 1 hierarchy level (L >= 1).")
+            raise ValueError("RecGen requires at least 1 hierarchy level (L >= 1).")
         if any(c < 1 for c in self.chunk_sizes):
             raise ValueError(f"All chunk_sizes must be >= 1, got {self.chunk_sizes}")
         if len(self.converter_prefix_lengths) != L:
@@ -204,13 +204,13 @@ class RacgenConfig:
     def theoretical_global_kv_bytes(
         self,
         seq_len: int,
-        mode: Literal["racgen", "hiergen"] = "racgen",
+        mode: Literal["recgen", "hiergen"] = "recgen",
         batch_size: int = 1,
         dtype_bytes: int = 2,
     ) -> int:
         """Exact global KV cache bytes after encoding `seq_len` tokens."""
         total = 0
-        if mode == "racgen":
+        if mode == "recgen":
             n_top = seq_len // self.meta_block_size
             total = batch_size * n_top * self.encoders[-1].kv_bytes_per_position(dtype_bytes)
         elif mode == "hiergen":
@@ -249,11 +249,11 @@ class RacgenConfig:
         Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "RacgenConfig":
+    def from_dict(cls, data: dict[str, Any]) -> "RecGenConfig":
         return cls(**data)
 
     @classmethod
-    def load_json(cls, path: str | Path) -> "RacgenConfig":
+    def load_json(cls, path: str | Path) -> "RecGenConfig":
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
 
     @classmethod
@@ -270,8 +270,8 @@ class RacgenConfig:
         decoder_layers: tuple[int, ...] | None = None,
         qk_norm: bool = False,
         tie_word_embeddings: bool = False,
-    ) -> "RacgenConfig":
-        """Compact CPU-friendly RACGEN config for unit tests and toy distillation."""
+    ) -> "RecGenConfig":
+        """Compact CPU-friendly RecGen config for unit tests and toy distillation."""
         L = len(chunk_sizes)
         if converter_prefix_lengths is None:
             converter_prefix_lengths = tuple(2 for _ in range(L))
@@ -318,8 +318,8 @@ class RacgenConfig:
         )
 
     @classmethod
-    def paper_600m(cls, chunk_sizes: tuple[int, int] = (4, 4)) -> "RacgenConfig":
-        """Exact RACGEN 600M configuration from Table 9 of arXiv:2512.20687."""
+    def paper_600m(cls, chunk_sizes: tuple[int, int] = (4, 4)) -> "RecGenConfig":
+        """Exact RecGen 600M configuration from Table 9 of arXiv:2512.20687."""
         c1, c2 = chunk_sizes
         hidden = 1664
         blk = TransformerBlockConfig(

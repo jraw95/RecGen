@@ -6,20 +6,20 @@ import unittest
 
 import torch
 
-from racgen.bench import (
+from recgen.bench import (
     analytical_kv_scaling_table,
-    benchmark_racgen,
+    benchmark_recgen,
     benchmark_vanilla,
     evaluate_perplexity,
 )
-from racgen.config import RacgenConfig, TransformerBlockConfig
-from racgen.convert import ConversionSpec, convert_from_toy_transformer
-from racgen.model import RacgenModel, VanillaCausalLM
+from recgen.config import RecGenConfig, TransformerBlockConfig
+from recgen.convert import ConversionSpec, convert_from_toy_transformer
+from recgen.model import RecGenModel, VanillaCausalLM
 
 
-class TestRacgenKVCache(unittest.TestCase):
+class TestRecGenKVCache(unittest.TestCase):
     def test_measured_kv_bytes_match_theory_exact(self) -> None:
-        """Measured Racgen/HierGen tensor bytes match theoretical formula to the single byte."""
+        """Measured RecGen/HierGen tensor bytes match theoretical formula to the single byte."""
         torch.manual_seed(50)
         stock_cfg = TransformerBlockConfig(
             hidden_size=64,
@@ -30,7 +30,7 @@ class TestRacgenKVCache(unittest.TestCase):
             max_position_embeddings=8192,
         )
         vanilla = VanillaCausalLM(vocab_size=128, block_cfg=stock_cfg)
-        racgen, _ = convert_from_toy_transformer(
+        recgen, _ = convert_from_toy_transformer(
             vanilla,
             ConversionSpec(
                 chunk_sizes=(4, 4),
@@ -39,7 +39,7 @@ class TestRacgenKVCache(unittest.TestCase):
             ),
         )
         vanilla.eval()
-        racgen.eval()
+        recgen.eval()
 
         dtype_bytes = 4  # FP32 on CPU
         peak_local_by_len: list[int] = []
@@ -52,11 +52,11 @@ class TestRacgenKVCache(unittest.TestCase):
             expected_v_bytes = seq_len * stock_cfg.kv_bytes_per_position(dtype_bytes)
             self.assertEqual(v_bytes, expected_v_bytes)
 
-            # Racgen recursive prefill + 1 meta-block (16 tokens) -> total `seq_len`
-            _, p_state = racgen.generate(prompt, max_new_tokens=16, mode="racgen", temperature=0.0)
+            # RecGen recursive prefill + 1 meta-block (16 tokens) -> total `seq_len`
+            _, p_state = recgen.generate(prompt, max_new_tokens=16, mode="recgen", temperature=0.0)
             p_global_bytes = p_state.kv_cache.global_kv_bytes()
-            expected_p_global = racgen.config.theoretical_global_kv_bytes(
-                seq_len, mode="racgen", batch_size=1, dtype_bytes=dtype_bytes
+            expected_p_global = recgen.config.theoretical_global_kv_bytes(
+                seq_len, mode="recgen", batch_size=1, dtype_bytes=dtype_bytes
             )
             self.assertEqual(p_global_bytes, expected_p_global)
             # Zero-cache prefill on lower encoders: peak_global_bytes MUST equal steady-state top-level KV!
@@ -71,7 +71,7 @@ class TestRacgenKVCache(unittest.TestCase):
 
         # Local decoder KV cache high-water mark MUST be strictly O(1) constant across 64..4096!
         self.assertEqual(len(set(peak_local_by_len)), 1)
-        expected_local = racgen.config.theoretical_peak_local_kv_bytes(
+        expected_local = recgen.config.theoretical_peak_local_kv_bytes(
             batch_size=1, dtype_bytes=dtype_bytes
         )
         self.assertEqual(peak_local_by_len[0], expected_local)
@@ -88,25 +88,25 @@ class TestRacgenKVCache(unittest.TestCase):
             max_position_embeddings=2048,
         )
         vanilla = VanillaCausalLM(vocab_size=64, block_cfg=stock_cfg)
-        racgen, _ = convert_from_toy_transformer(vanilla, ConversionSpec(chunk_sizes=(2, 2)))
+        recgen, _ = convert_from_toy_transformer(vanilla, ConversionSpec(chunk_sizes=(2, 2)))
 
         prompt = torch.randint(0, 64, (1, 64))
         v_row = benchmark_vanilla(vanilla, prompt, decode_len=16)
-        p_row = benchmark_racgen(racgen, prompt, decode_len=16, mode="racgen")
+        p_row = benchmark_recgen(recgen, prompt, decode_len=16, mode="recgen")
 
         self.assertGreater(v_row.peak_kv_bytes, p_row.peak_kv_bytes)
         self.assertGreater(p_row.decode_tok_per_s, 0.0)
         self.assertGreater(p_row.tpm_tok_s_per_gib, 0.0)
 
         ppl_v = evaluate_perplexity(vanilla, prompt, window_size=32)
-        ppl_p = evaluate_perplexity(racgen, prompt, window_size=32)
+        ppl_p = evaluate_perplexity(recgen, prompt, window_size=32)
         self.assertGreater(ppl_v, 1.0)
         self.assertGreater(ppl_p, 1.0)
 
-        table = analytical_kv_scaling_table(stock_cfg, racgen.config)
+        table = analytical_kv_scaling_table(stock_cfg, recgen.config)
         self.assertEqual(len(table), 6)
         self.assertEqual(table[-1]["context_len"], 1_048_576)
-        self.assertGreater(table[-1]["racgen_compression_ratio"], 3.0)
+        self.assertGreater(table[-1]["recgen_compression_ratio"], 3.0)
 
 
 if __name__ == "__main__":

@@ -13,9 +13,9 @@ from typing import Any, Literal
 import torch
 import torch.nn.functional as F
 
-from racgen.config import RacgenConfig, TransformerBlockConfig
-from racgen.convert import ConversionSpec, convert_from_toy_transformer
-from racgen.model import RacgenModel, VanillaCausalLM
+from recgen.config import RecGenConfig, TransformerBlockConfig
+from recgen.convert import ConversionSpec, convert_from_toy_transformer
+from recgen.model import RecGenModel, VanillaCausalLM
 
 
 @dataclass
@@ -90,12 +90,12 @@ def benchmark_vanilla(
 
 
 @torch.no_grad()
-def benchmark_racgen(
-    model: RacgenModel,
+def benchmark_recgen(
+    model: RecGenModel,
     prompt_ids: torch.Tensor,
     decode_len: int,
-    mode: Literal["racgen", "hiergen"] = "racgen",
-    name: str = "RACGEN",
+    mode: Literal["recgen", "hiergen"] = "recgen",
+    name: str = "RecGen",
 ) -> BenchRow:
     device = prompt_ids.device
     bsz, prompt_len = prompt_ids.shape
@@ -113,8 +113,8 @@ def benchmark_racgen(
     _sync(device)
     t1 = time.perf_counter()
     for _ in range(blocks_needed):
-        if mode == "racgen":
-            model.decode_meta_block_racgen(state, temperature=0.0)
+        if mode == "recgen":
+            model.decode_meta_block_recgen(state, temperature=0.0)
         else:
             model.decode_meta_block_hiergen(state, temperature=0.0)
     _sync(device)
@@ -143,7 +143,7 @@ def benchmark_racgen(
 
 @torch.no_grad()
 def evaluate_perplexity(
-    model: RacgenModel | VanillaCausalLM,
+    model: RecGenModel | VanillaCausalLM,
     token_ids: torch.Tensor,
     window_size: int = 256,
 ) -> float:
@@ -159,7 +159,7 @@ def evaluate_perplexity(
         chunk = token_ids[:, start : min(seq_len, start + window_size)]
         if chunk.shape[1] < 2:
             continue
-        if isinstance(model, RacgenModel):
+        if isinstance(model, RecGenModel):
             out = model(chunk, labels=None, return_states=False)
             assert out.logits is not None
             logits = out.logits[:, 1:, :].float()
@@ -183,24 +183,24 @@ def evaluate_perplexity(
 
 def analytical_kv_scaling_table(
     stock_cfg: TransformerBlockConfig,
-    racgen_cfg: RacgenConfig,
+    recgen_cfg: RecGenConfig,
     context_lengths: tuple[int, ...] = (2048, 8192, 32768, 65536, 131072, 1048576),
     dtype_bytes: int = 2,
 ) -> list[dict[str, Any]]:
     """Compute exact analytical KV-cache comparison from 2K to 1M tokens."""
     rows: list[dict[str, Any]] = []
-    local_o1 = racgen_cfg.theoretical_peak_local_kv_bytes(batch_size=1, dtype_bytes=dtype_bytes)
+    local_o1 = recgen_cfg.theoretical_peak_local_kv_bytes(batch_size=1, dtype_bytes=dtype_bytes)
     for ctx in context_lengths:
         stock_b = ctx * stock_cfg.kv_bytes_per_position(dtype_bytes)
-        hier_b = racgen_cfg.theoretical_global_kv_bytes(ctx, mode="hiergen", dtype_bytes=dtype_bytes) + local_o1
-        rec_b = racgen_cfg.theoretical_global_kv_bytes(ctx, mode="racgen", dtype_bytes=dtype_bytes) + local_o1
+        hier_b = recgen_cfg.theoretical_global_kv_bytes(ctx, mode="hiergen", dtype_bytes=dtype_bytes) + local_o1
+        rec_b = recgen_cfg.theoretical_global_kv_bytes(ctx, mode="recgen", dtype_bytes=dtype_bytes) + local_o1
         rows.append(
             {
                 "context_len": ctx,
                 "stock_mib": round(stock_b / (1024.0**2), 3),
-                "racgen_hiergen_mib": round(hier_b / (1024.0**2), 3),
-                "racgen_recursive_mib": round(rec_b / (1024.0**2), 3),
-                "racgen_compression_ratio": round(stock_b / max(rec_b, 1), 2),
+                "recgen_hiergen_mib": round(hier_b / (1024.0**2), 3),
+                "recgen_recursive_mib": round(rec_b / (1024.0**2), 3),
+                "recgen_compression_ratio": round(stock_b / max(rec_b, 1), 2),
                 "local_o1_kib": round(local_o1 / 1024.0, 2),
             }
         )
@@ -224,7 +224,7 @@ def format_markdown_table(rows: list[BenchRow]) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="RACGEN vs Vanilla Transformer Benchmark")
+    parser = argparse.ArgumentParser(description="RecGen vs Vanilla Transformer Benchmark")
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--prompt-lens", type=int, nargs="+", default=[128, 512, 1024])
     parser.add_argument("--decode-len", type=int, default=64)
@@ -242,20 +242,20 @@ def main() -> None:
         max_position_embeddings=8192,
     )
     vanilla = VanillaCausalLM(vocab_size=512, block_cfg=stock_cfg).to(device)
-    racgen, _ = convert_from_toy_transformer(
+    recgen, _ = convert_from_toy_transformer(
         vanilla, ConversionSpec(chunk_sizes=tuple(args.chunk_sizes))
     )
-    racgen = racgen.to(device)
+    recgen = recgen.to(device)
 
     rows: list[BenchRow] = []
     for plen in args.prompt_lens:
         prompt = torch.randint(0, 512, (1, plen), device=device)
         rows.append(benchmark_vanilla(vanilla, prompt, args.decode_len, name="Vanilla-8L"))
         rows.append(
-            benchmark_racgen(racgen, prompt, args.decode_len, mode="hiergen", name="RACGEN-HierGen")
+            benchmark_recgen(recgen, prompt, args.decode_len, mode="hiergen", name="RecGen-HierGen")
         )
         rows.append(
-            benchmark_racgen(racgen, prompt, args.decode_len, mode="racgen", name="Racgen recursive generation")
+            benchmark_recgen(recgen, prompt, args.decode_len, mode="recgen", name="RecGen recursive generation")
         )
 
     print(format_markdown_table(rows))

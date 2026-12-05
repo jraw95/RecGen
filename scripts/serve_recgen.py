@@ -26,8 +26,8 @@ import torch
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from racgen.config import RacgenConfig
-from racgen.model import RacgenModel
+from recgen.config import RecGenConfig
+from recgen.model import RecGenModel
 
 
 class InferenceBackend:
@@ -37,7 +37,7 @@ class InferenceBackend:
         model_path: str,
         tokenizer_path: str,
         served_model: str,
-        decode_mode: str = "racgen",
+        decode_mode: str = "recgen",
         force_ignore_eos: bool = False,
     ) -> None:
         from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -69,14 +69,14 @@ class InferenceBackend:
             )
             self.model.eval()
             self.max_model_len = int(getattr(self.model.config, "max_position_embeddings", 40960))
-        elif mode == "racgen":
+        elif mode == "recgen":
             run_dir = Path(model_path)
             print(f"[serve] Loading custom model from {run_dir} in BF16...", flush=True)
-            cfg = RacgenConfig.load_json(run_dir / "racgen_config.json")
-            self.model = RacgenModel(cfg)
-            state_dict = torch.load(run_dir / "racgen_bf16.pt", map_location="cpu", weights_only=True)
+            cfg = RecGenConfig.load_json(run_dir / "recgen_config.json")
+            self.model = RecGenModel(cfg)
+            state_dict = torch.load(run_dir / "recgen_bf16.pt", map_location="cpu", weights_only=True)
             if "decoders.0.norm.weight" in state_dict:
-                from racgen.layers import RMSNorm
+                from recgen.layers import RMSNorm
                 self.model.decoders[0].norm = RMSNorm(cfg.decoder_embed_dim, eps=cfg.rms_norm_eps)
             has_lora_keys = any(".lora_a" in k for k in state_dict.keys())
             if cfg.lora.enabled and has_lora_keys:
@@ -209,8 +209,8 @@ class InferenceBackend:
                 skip = trailing
                 trailing = 0
                 t_m0 = time.perf_counter()
-                if self.decode_mode == "racgen":
-                    blk, _, _ = self.model.decode_meta_block_racgen(state, temperature=temperature)
+                if self.decode_mode == "recgen":
+                    blk, _, _ = self.model.decode_meta_block_recgen(state, temperature=temperature)
                 else:
                     blk, _, _ = self.model.decode_meta_block_hiergen(state, temperature=temperature)
                 if self.device.type == "cuda":
@@ -445,11 +445,11 @@ def make_handler(backend: InferenceBackend):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="OpenAI-compatible server for R9700 benchmarking")
-    parser.add_argument("--mode", choices=["stock", "racgen"], required=True)
+    parser.add_argument("--mode", choices=["stock", "recgen"], required=True)
     parser.add_argument("--model-path", required=True)
     parser.add_argument("--tokenizer-path", default="Qwen/Qwen3-1.7B")
     parser.add_argument("--served-model", default="Qwen/Qwen3-1.7B")
-    parser.add_argument("--decode-mode", choices=["racgen", "hiergen"], default="racgen")
+    parser.add_argument("--decode-mode", choices=["recgen", "hiergen"], default="recgen")
     parser.add_argument("--ignore-eos", action="store_true")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8790)

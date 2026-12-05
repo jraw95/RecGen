@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train grounded L=1 RACGEN from a local Qwen3 teacher on packed 512-token rows."""
+"""Train grounded L=1 RecGen from a local Qwen3 teacher on packed 512-token rows."""
 import argparse
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
@@ -20,11 +20,11 @@ import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from racgen.config import LoRAConfig
-from racgen.convert import ConversionSpec, convert_from_hf_causal_lm
-from racgen.distill import MemoryWatchdog, compute_boundary_matching_loss
-from racgen.model import cosine_distance_loss
-from racgen.tiled_loss import tiled_linear_dense_ce_kd
+from recgen.config import LoRAConfig
+from recgen.convert import ConversionSpec, convert_from_hf_causal_lm
+from recgen.distill import MemoryWatchdog, compute_boundary_matching_loss
+from recgen.model import cosine_distance_loss
+from recgen.tiled_loss import tiled_linear_dense_ce_kd
 
 PROMPTS = ("The capital of France is", "I have 12 apples and give away 5. I have",
            "The old lighthouse keeper opened the letter and")
@@ -94,7 +94,7 @@ def convert(teacher, a):
         raise ValueError("Split needs at least one encoder layer")
     lora = a.adapt_mode == "lora"
     spec = ConversionSpec(chunk_sizes=(4,), converter_prefix_lengths=(2,), encoder_layers=(coarse,),
-                          decoder_layers=(a.num_local_dec_layers,), grounded_l1_racgen=True,
+                          decoder_layers=(a.num_local_dec_layers,), grounded_l1_recgen=True,
                           boundary_biased_chunker=a.chunker_init == "boundary_biased",
                           recursive_loss_weight=0., freeze_coarse_backbone=lora,
                           lora=LoRAConfig(enabled=lora, rank=a.lora_rank if lora else 0, alpha=64.,
@@ -292,7 +292,7 @@ def evaluate_windows(m, tok, datasets, a, step, device):
             stats.update({f"val_{name}_off{i}_ppl": v for i, v in enumerate(nll.exp().tolist())})
         for prompt in PROMPTS:
             x = tok(prompt, return_tensors="pt").input_ids.to(device)
-            ids, _ = m.generate(x, 96, mode="racgen", temperature=0.)
+            ids, _ = m.generate(x, 96, mode="recgen", temperature=0.)
             sample = tok.decode(ids[0, x.shape[1]:], skip_special_tokens=True)
             append(a.output_dir / "samples.jsonl", dict(step=step, prompt=prompt, continuation=sample))
             print(prompt, repr(sample[:100]), flush=True)
@@ -394,7 +394,7 @@ def train(m, t, layer, stream, a, guard, device, tok, datasets, start):
     elif latest.exists() or (a.output_dir / "metrics.jsonl").exists():
         raise FileExistsError("Use --resume or select a fresh --output-dir")
 
-    m.config.save_json(a.output_dir / "racgen_config.json")
+    m.config.save_json(a.output_dir / "recgen_config.json")
 
     def save():
         guard.check(device=device)
@@ -466,10 +466,10 @@ def train(m, t, layer, stream, a, guard, device, tok, datasets, start):
     m.merge_lora()
     export = a.output_dir / "export_bf16"
     export.mkdir(exist_ok=True)
-    replace(m.config, lora=LoRAConfig(enabled=False)).save_json(export / "racgen_config.json")
+    replace(m.config, lora=LoRAConfig(enabled=False)).save_json(export / "recgen_config.json")
     atomic_save(weights(m), export / "model_bf16.pt")
     summary = json.dumps(dict(step=step, max_steps=step, tokens_seen=tokens, best_mean_nll=best,
-                              racgen_post_distill_ppl=val["val_wt2_ppl"], validation=val,
+                              recgen_post_distill_ppl=val["val_wt2_ppl"], validation=val,
                               elapsed_s=time.monotonic()-start), indent=2)
     (export / "summary.json").write_text(summary)
     (a.output_dir / "summary.json").write_text(summary)

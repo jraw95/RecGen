@@ -1,4 +1,4 @@
-# Racgen Open Implementation & Transformer-to-Racgen Converter — Architecture & Design Specification
+# RecGen Open Implementation & Transformer-to-RecGen Converter — Architecture & Design Specification
 
 **Reference paper:** Yuma Ichikawa, Naoya Takagi, Takumi Nakagawa, Yuzi Kanazawa, Akira Sakai (Fujitsu Limited / RIKEN AIP), [arXiv:2512.20687](https://arxiv.org/abs/2512.20687).
 
@@ -6,7 +6,7 @@
 
 ## 1. Paper Distillation & Exact Mathematical Specification
 
-Racgen replaces a flat Transformer's horizontal token-by-token scanning over an ever-growing KV cache with **vertical multi-resolution context scanning** across an $L$-level hierarchy.
+RecGen replaces a flat Transformer's horizontal token-by-token scanning over an ever-growing KV cache with **vertical multi-resolution context scanning** across an $L$-level hierarchy.
 
 ### 1.1 Hierarchy & Indexing Notation
 
@@ -75,13 +75,13 @@ Using 0-based token indexing $t_0, t_1, \dots, t_{T-1}$, our implementation alig
   - Therefore $\frac{\partial\,\mathrm{logits}[k]}{\partial\, X^{(0)}[s]} = 0$ for **all** $s \ge k$.
 - Alignment with Hugging Face CausalLM teachers during distillation:
   - HF teacher `teacher_logits[:, k-1]` predicts `input_ids[:, k]` from `input_ids[:, :k]`.
-  - Racgen `racgen_logits[:, k]` predicts `input_ids[:, k]` from `input_ids[:, :k]`.
-  - Thus `racgen_logits[:, 1:]` aligns **1:1** with `teacher_logits[:, :-1]` and `labels = input_ids[:, 1:]`!
+  - RecGen `recgen_logits[:, k]` predicts `input_ids[:, k]` from `input_ids[:, :k]`.
+  - Thus `recgen_logits[:, 1:]` aligns **1:1** with `teacher_logits[:, :-1]` and `labels = input_ids[:, 1:]`!
 
-### 1.5 Learning Objective & Recursive Generation (Racgen)
+### 1.5 Learning Objective & Recursive Generation (RecGen)
 
 From Paper Eq. (8)–(9):
-$$\mathcal{L}_{\text{Racgen}} = \mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}, \qquad \mathcal{L}_{\text{rec}} = \sum_{l=1}^{L} \frac{1}{M_{l-1}} \sum_{i=1}^{M_{l-1}} \left(1 - \cos\!\left(\widehat{X}_i^{(l-1)},\, X_i^{(l-1)}\right)\right)$$
+$$\mathcal{L}_{\text{RecGen}} = \mathcal{L}_{\text{token}} + \alpha \mathcal{L}_{\text{rec}}, \qquad \mathcal{L}_{\text{rec}} = \sum_{l=1}^{L} \frac{1}{M_{l-1}} \sum_{i=1}^{M_{l-1}} \left(1 - \cos\!\left(\widehat{X}_i^{(l-1)},\, X_i^{(l-1)}\right)\right)$$
 Paper ablation (Appendix B.1) shows $\alpha \approx 0.3$ maximizes downstream zero-shot accuracy while driving bottleneck mismatch $\|\widehat{X}^{(L-1)} - X^{(L-1)}\| \to 0$.
 
 **Two Decoding Schedules (Paper Appendix A, Definitions 1–2 & Theorem 1):**
@@ -89,19 +89,19 @@ Paper ablation (Appendix B.1) shows $\alpha \approx 0.3$ maximizes downstream ze
 | Schedule | Retained Global KV after Prefill | Bottom-Up Re-Encoding? | Top-Level Update at Meta-Block $g+1$ | Global KV Size | Global KV Read Traffic |
 |---|---|---|---|---|---|
 | **HierGen** | $\mathrm{KV}^{(1)}, \dots, \mathrm{KV}^{(L)}$ | Yes (levels $1 \dots L-1$) | $A_{g+1}^{(L)} = \mathcal{C}^{(L)}(X_{I_{g+1}^{(L)}}^{(L-1)})$ | $\sum_{l=1}^{L} \mathcal{O}(T / C_{\le l})$ | $\sum_{l=1}^{L} \mathcal{O}((T / C_{\le l})^2)$ |
-| **Racgen** | **$\mathrm{KV}^{(L)}$ ONLY** | **None (0 lower-encoder calls!)** | $\widehat{A}_{g+1}^{(L)} = \mathcal{C}^{(L)}(\widehat{X}_{I_{g+1}^{(L)}}^{(L-1)})$ | $\mathcal{O}(T / C_{\le L})$ | $\mathcal{O}((T / C_{\le L})^2)$ |
+| **RecGen** | **$\mathrm{KV}^{(L)}$ ONLY** | **None (0 lower-encoder calls!)** | $\widehat{A}_{g+1}^{(L)} = \mathcal{C}^{(L)}(\widehat{X}_{I_{g+1}^{(L)}}^{(L-1)})$ | $\mathcal{O}(T / C_{\le L})$ | $\mathcal{O}((T / C_{\le L})^2)$ |
 
-**Theorem 1 (Exactness):** Under deterministic streaming $\mathsf{STEP}_{\mathcal{F}^{(L)}}$ and bottleneck recursive consistency $\widehat{X}_{I_g^{(L)}}^{(L-1)} = X_{I_g^{(L)}}^{(L-1)}$, Racgen and HierGen produce identical top-level inputs $\widehat{A}_g^{(L)} = A_g^{(L)}$, identical caches $\mathrm{KV}_{\le g}^{(L)}$, and identical output distributions $p_\theta^{\text{Rec}} = p_\theta^{\text{Hier}}$.
+**Theorem 1 (Exactness):** Under deterministic streaming $\mathsf{STEP}_{\mathcal{F}^{(L)}}$ and bottleneck recursive consistency $\widehat{X}_{I_g^{(L)}}^{(L-1)} = X_{I_g^{(L)}}^{(L-1)}$, RecGen and HierGen produce identical top-level inputs $\widehat{A}_g^{(L)} = A_g^{(L)}$, identical caches $\mathrm{KV}_{\le g}^{(L)}$, and identical output distributions $p_\theta^{\text{Rec}} = p_\theta^{\text{Hier}}$.
 
 ### 1.6 Arbitrary Prompt-Length Handling ($P = G B + r$)
 
 For real-world prompts whose length $P$ is not divisible by $B$:
-1. Prefill the $G = \lfloor P / B \rfloor$ complete meta-blocks ($P_{\text{full}} = G B$ tokens) through $\mathcal{E}^{(1)} \dots \mathcal{E}^{(L)}$ to obtain $X_G^{(L)}$ and $\mathrm{KV}_{\le G}^{(L)}$ (if $G = 0$, $X_0^{(L)}$ is the learned start latent and $\mathrm{KV}^{(L)}$ is empty). In Racgen mode, immediately discard $\mathrm{KV}^{(1)} \dots \mathrm{KV}^{(L-1)}$.
+1. Prefill the $G = \lfloor P / B \rfloor$ complete meta-blocks ($P_{\text{full}} = G B$ tokens) through $\mathcal{E}^{(1)} \dots \mathcal{E}^{(L)}$ to obtain $X_G^{(L)}$ and $\mathrm{KV}_{\le G}^{(L)}$ (if $G = 0$, $X_0^{(L)}$ is the learned start latent and $\mathrm{KV}^{(L)}$ is empty). In RecGen mode, immediately discard $\mathrm{KV}^{(1)} \dots \mathrm{KV}^{(L-1)}$.
 2. For the $r = P \bmod B$ trailing prompt tokens:
    - Run top-down latent decoders $\mathcal{D}^{(L)} \dots \mathcal{D}^{(2)}$ on $X_G^{(L)}$ once to get the $C_2$ level-1 latents for meta-block $G+1$.
    - The first $\lfloor r / C_1 \rfloor$ sub-chunks are already fixed by the prompt.
    - In the active sub-chunk $c_{\text{cur}} = \lfloor r / C_1 \rfloor$, prefill $\mathcal{G}^{(1)}$ with its $r \bmod C_1$ known tokens, sample the remaining $C_1 - (r \bmod C_1)$ tokens, and decode remaining sub-chunks $c > c_{\text{cur}}$ in parallel.
-   - Once all $B$ tokens of meta-block $G+1$ are complete, perform the Racgen (or HierGen) top-level update and continue generating full meta-blocks!
+   - Once all $B$ tokens of meta-block $G+1$ are complete, perform the RecGen (or HierGen) top-level update and continue generating full meta-blocks!
 
 ---
 
@@ -110,8 +110,8 @@ For real-world prompts whose length $P$ is not divisible by $B$:
 For a causal Transformer layer with $H_{\text{kv}}$ KV heads, head dimension $d_h$, and BF16/FP16 precision ($2$ bytes/element), one cached token costs $2 \cdot H_{\text{kv}} \cdot d_h \cdot 2 = 4 H_{\text{kv}} d_h$ bytes per layer.
 
 - **Stock Transformer global KV:** $4 \cdot N_{\text{attn}} \cdot H_{\text{kv}} \cdot d_h \cdot T$ bytes.
-- **Racgen recursive global KV:** $4 \cdot N_{\text{enc},L}^{\text{attn}} \cdot H_{\text{kv}} \cdot d_h \cdot \lceil T / B \rceil$ bytes.
-- **Racgen recursive local decoder KV (constant $O(1)$!):**
+- **RecGen recursive global KV:** $4 \cdot N_{\text{enc},L}^{\text{attn}} \cdot H_{\text{kv}} \cdot d_h \cdot \lceil T / B \rceil$ bytes.
+- **RecGen recursive local decoder KV (constant $O(1)$!):**
   $$\mathrm{KV}_{\text{local}} = \max_{l} \left[ 4 \cdot N_{\text{dec},l} \cdot H_{\text{kv}} \cdot d_h \cdot (R_l + C_l - 1) \cdot \text{parallel\_chunks}_l \right]$$
   For `Qwen3-1.7B` ($N_{\text{dec},1}=4, H_{\text{kv}}=8, d_h=128, R_1=2, C_1=4, C_2=4$): only **320 KiB** ($0.0003$ GiB), completely independent of $T$.
 
@@ -120,34 +120,34 @@ For a causal Transformer layer with $H_{\text{kv}}$ KV heads, head dimension $d_
 | Model Configuration | Global KV (B/tok) | KV Reduction | 8K Context | 32K Context | 128K Context | 1M Context |
 |---|---:|---:|---:|---:|---:|---:|
 | Paper 1.2B Vanilla (`24L, 32 KVh, d=60`) | 184,320.0 | 1.0x | 1,440.00 MiB | 5,760.00 MiB | 22.500 GiB | 180.000 GiB |
-| Paper 1.2B Racgen `(2,2)` Racgen (`6L top, B=4`) | 11,520.0 | **16.0x** | 90.00 MiB | 360.00 MiB | 1.406 GiB | 11.250 GiB |
-| Paper 1.2B Racgen `(4,4)` Racgen (`6L top, B=16`) | 2,880.0 | **64.0x** | 22.50 MiB | 90.00 MiB | 0.352 GiB | 2.812 GiB |
+| Paper 1.2B RecGen `(2,2)` RecGen (`6L top, B=4`) | 11,520.0 | **16.0x** | 90.00 MiB | 360.00 MiB | 1.406 GiB | 11.250 GiB |
+| Paper 1.2B RecGen `(4,4)` RecGen (`6L top, B=16`) | 2,880.0 | **64.0x** | 22.50 MiB | 90.00 MiB | 0.352 GiB | 2.812 GiB |
 | **Qwen3-1.7B Stock** (`28L, 8 KVh, d=128`) | 114,688.0 | 1.0x | 896.00 MiB | 3,584.00 MiB | 14.000 GiB | 112.000 GiB |
-| **Qwen3-1.7B Racgen `(2,2)` Racgen** (`20L top, B=4`) | 20,480.0 | **5.6x** | 160.00 MiB | 640.00 MiB | 2.500 GiB | 20.000 GiB |
-| **Qwen3-1.7B Racgen `(4,4)` Racgen** (`20L top, B=16`) | 5,120.0 | **22.4x** | 40.00 MiB | 160.00 MiB | 0.625 GiB | 5.000 GiB |
+| **Qwen3-1.7B RecGen `(2,2)` RecGen** (`20L top, B=4`) | 20,480.0 | **5.6x** | 160.00 MiB | 640.00 MiB | 2.500 GiB | 20.000 GiB |
+| **Qwen3-1.7B RecGen `(4,4)` RecGen** (`20L top, B=16`) | 5,120.0 | **22.4x** | 40.00 MiB | 160.00 MiB | 0.625 GiB | 5.000 GiB |
 | **Qwen3.5-2B Stock** (`6 full-attn L, 2 KVh, d=256`)* | 12,288.0 | 1.0x | 96.00 MiB | 384.00 MiB | 1.500 GiB | 12.000 GiB |
-| **Qwen3.5-2B Racgen `(4,4)` Racgen** (`5 full-attn top, B=16`)* | 640.0 | **19.2x** | 5.00 MiB | 20.00 MiB | 0.078 GiB | 0.625 GiB |
+| **Qwen3.5-2B RecGen `(4,4)` RecGen** (`5 full-attn top, B=16`)* | 640.0 | **19.2x** | 5.00 MiB | 20.00 MiB | 0.078 GiB | 0.625 GiB |
 | **Qwen4-35B-A3B Stock** (`10 full-attn L, 2 KVh, d=256`)* | 20,480.0 | 1.0x | 160.00 MiB | 640.00 MiB | 2.500 GiB | 20.000 GiB |
-| **Qwen4-35B-A3B Racgen `(4,4)` Racgen** (`8 full-attn top, B=16`)* | 1,024.0 | **20.0x** | 8.00 MiB | 32.00 MiB | 0.125 GiB | 1.000 GiB |
+| **Qwen4-35B-A3B RecGen `(4,4)` RecGen** (`8 full-attn top, B=16`)* | 1,024.0 | **20.0x** | 8.00 MiB | 32.00 MiB | 0.125 GiB | 1.000 GiB |
 
-*\*Hybrid DeltaNet/recurrent models (`Qwen3.5`, `Qwen4-35B-A3B`) additionally hold a small constant $O(1)$ recurrent SSM state per linear-attention layer (~6–12 MiB total). Beyond the 19–20x full-attention KV reduction, Racgen recursive executes the heavy backbone (including all 3B active MoE experts in `Qwen4-35B-A3B`) **only once per $B$ tokens**, cutting decode weight-bandwidth reads per token by up to $B\times$ (4x–16x).*
+*\*Hybrid DeltaNet/recurrent models (`Qwen3.5`, `Qwen4-35B-A3B`) additionally hold a small constant $O(1)$ recurrent SSM state per linear-attention layer (~6–12 MiB total). Beyond the 19–20x full-attention KV reduction, RecGen recursive executes the heavy backbone (including all 3B active MoE experts in `Qwen4-35B-A3B`) **only once per $B$ tokens**, cutting decode weight-bandwidth reads per token by up to $B\times$ (4x–16x).*
 
 ### Key Architectural Trade-Off Discovered During Model Audit
 
 Inspecting the actual HF configs on `the local workstation` and Hugging Face revealed two distinct Qwen families:
-1. **Pure Full-Attention Dense Transformers** (`Qwen3-0.6B`, `Qwen3-1.7B`, `Qwen2.5-1.5B`): every layer is standard RoPE GQA + SwiGLU (+ QK-Norm in Qwen3). These map **1:1 natively** into pure-PyTorch `RacgenModel` with zero architectural compromises and yield the largest absolute KV-memory drop (14.0 GiB $\to$ 0.625 GiB at 128K for `Qwen3-1.7B`).
+1. **Pure Full-Attention Dense Transformers** (`Qwen3-0.6B`, `Qwen3-1.7B`, `Qwen2.5-1.5B`): every layer is standard RoPE GQA + SwiGLU (+ QK-Norm in Qwen3). These map **1:1 natively** into pure-PyTorch `RecGenModel` with zero architectural compromises and yield the largest absolute KV-memory drop (14.0 GiB $\to$ 0.625 GiB at 128K for `Qwen3-1.7B`).
 2. **Hybrid Gated-DeltaNet + Full-Attention Models** (`Qwen3.5-0.8B/2B/4B`, `Qwen4-35B-A3B`): 3 out of 4 layers are recurrent linear-attention (`linear_attention`), and 1 out of 4 is full attention (`full_attention_interval = 4`). Our converter supports these via `HFHybridBackboneWrapper` (keeping the pretrained DeltaNet + MoE layers intact inside the coarsest stream $\mathcal{F}^{(L)}$ while transplanting the full-attention layers into the lightweight local decoders $\mathcal{G}^{(l)}$).
 
 ---
 
-## 3. Transformer $\to$ Racgen Weight Transplant & Adapter Strategy
+## 3. Transformer $\to$ RecGen Weight Transplant & Adapter Strategy
 
 Unlike Fujitsu's from-scratch 134B-token pretraining, our converter preserves pretrained knowledge via a **Backbone-Dominant Split + Manifold-Preserving Bridge Init**:
 
 ### 3.1 Layer Partition (Example: 28-Layer `Qwen3-1.7B`, $L=2$)
 
 Given $N$ pretrained Transformer layers $[0, \dots, N-1]$:
-- **Level-1 Bottom-Up Encoder $\mathcal{F}^{(1)}$** ($N_{\text{enc},1} = 2$ layers): initialized from layers `[0, 1]`. (Runs only once during prefill; unloaded/idle during Racgen decode.)
+- **Level-1 Bottom-Up Encoder $\mathcal{F}^{(1)}$** ($N_{\text{enc},1} = 2$ layers): initialized from layers `[0, 1]`. (Runs only once during prefill; unloaded/idle during RecGen decode.)
 - **Coarsest Backbone $\mathcal{F}^{(2)}$** ($N_{\text{enc},2} = 20$ layers): initialized from middle/core layers `[2 .. 21]`. Holds the bulk of world knowledge and long-range reasoning.
 - **Level-2 Latent Decoder $\mathcal{G}^{(2)}$** ($N_{\text{dec},2} = 2$ layers): initialized from transition layers `[22, 23]`.
 - **Level-1 Token Decoder $\mathcal{G}^{(1)}$** ($N_{\text{dec},1} = 4$ layers): initialized from top layers `[24, 25, 26, 27]`, paired directly with the pretrained `embed_tokens` ($E_{\text{dec}}$), final `RMSNorm`, and `lm_head`!
@@ -171,20 +171,20 @@ Random initialization of chunkers and converters destroys pretrained hidden-stat
   - Lightweight bridges ($\mathcal{C}^{(l)}, \mathcal{U}^{(l)}, \widehat{X}_0^{(l)}$) and local decoders ($\mathcal{G}^{(l)}$) are trained in full (or LoRA for larger models).
 - **MoE Models (`Qwen4-35B-A3B`):**
   - `MoEFreezePolicy` freezes **100% of routed and shared expert MLP weights** (`*.mlp.experts.*`, `*.mlp.shared_expert.*`, `*.block_sparse_moe.*`) — freezing $>93\%$ of the 35B parameters.
-  - Only coarse attention LoRA adapters + optional router gates + Racgen bridges ($\mathcal{C}^{(l)}, \mathcal{U}^{(l)}$) + dense local decoders ($\mathcal{G}^{(l)}$) are trained.
+  - Only coarse attention LoRA adapters + optional router gates + RecGen bridges ($\mathcal{C}^{(l)}, \mathcal{U}^{(l)}$) + dense local decoders ($\mathcal{G}^{(l)}$) are trained.
 
 ---
 
 ## 4. Multi-Stage Distillation Objective
 
-Let $z_S = \text{Racgen}(t_{1:T})[:, 1:]$ be student logits and $z_T = \text{Teacher}(t_{1:T})[:, :-1]$ be frozen teacher logits (aligned 1:1 on targets $t_{2:T}$).
+Let $z_S = \text{RecGen}(t_{1:T})[:, 1:]$ be student logits and $z_T = \text{Teacher}(t_{1:T})[:, :-1]$ be frozen teacher logits (aligned 1:1 on targets $t_{2:T}$).
 
 $$\mathcal{L}_{\text{total}} = \lambda_{\text{ce}}\,\mathcal{L}_{\text{CE}}(z_S, t_{2:T}) + \lambda_{\text{kl}}\,\tau^2\,\mathrm{KL}\!\left(\mathrm{softmax}(z_T / \tau)\,\|\,\mathrm{softmax}(z_S / \tau)\right) + \lambda_{\text{hid}}\,\mathcal{L}_{\text{hid}}(\widehat{X}^{(0)}, H_T) + \alpha\,\mathcal{L}_{\text{rec}}$$
 
 where:
 - $\mathcal{L}_{\text{CE}}$: standard cross-entropy next-token loss.
 - $\mathcal{L}_{\text{KL}}$: temperature-scaled KL divergence ($\tau = 2.0$) against the frozen teacher's distribution.
-- $\mathcal{L}_{\text{hid}}$: cosine-distance hidden-state alignment between Racgen's final pre-LM-head representation $\widehat{X}^{(0)}[:, 1:]$ and the teacher's final hidden state $H_T[:, :-1]$ (projected if dims differ).
+- $\mathcal{L}_{\text{hid}}$: cosine-distance hidden-state alignment between RecGen's final pre-LM-head representation $\widehat{X}^{(0)}[:, 1:]$ and the teacher's final hidden state $H_T[:, :-1]$ (projected if dims differ).
 - $\mathcal{L}_{\text{rec}}$: Paper Eq. (9) cosine-distance recursive consistency loss between $\widehat{X}^{(l-1)}$ and $X^{(l-1)}$ across all levels $l = 1 \dots L$ ($\alpha = 0.3$).
 
 ### Three-Stage Curriculum
@@ -194,18 +194,18 @@ where:
 2. **Stage 2 — Joint LoRA + Hierarchy Adaptation (60% of steps):**
    Unfreeze LoRA adapters on $\mathcal{F}^{(L)}$ (LR $1\times 10^{-4}$, cosine decay). Backbone learns to attend across compressed chunk-level representations $A^{(L)}$.
 3. **Stage 3 — Recursive Rollout Consistency (20% of steps):**
-   Linearly anneal `racgen_prob` from $0.0 \to 1.0$: with probability `racgen_prob`, meta-block $g > 1$ feeds $\widehat{A}_g^{(L)} = \mathcal{C}^{(L)}(\widehat{X}_{I_g^{(L)}}^{(L-1)})$ instead of $A_g^{(L)}$ into $\mathcal{F}^{(L)}$ (detached or truncated-BPTT across chunks). Directly closes any residual train-test Racgen gap over long horizons.
+   Linearly anneal `recgen_prob` from $0.0 \to 1.0$: with probability `recgen_prob`, meta-block $g > 1$ feeds $\widehat{A}_g^{(L)} = \mathcal{C}^{(L)}(\widehat{X}_{I_g^{(L)}}^{(L-1)})$ instead of $A_g^{(L)}$ into $\mathcal{F}^{(L)}$ (detached or truncated-BPTT across chunks). Directly closes any residual train-test RecGen gap over long horizons.
 
 ---
 
-## 5. Module Layout (`src/racgen/`)
+## 5. Module Layout (`src/recgen/`)
 
 | File | Responsibility |
 |---|---|
-| `src/racgen/config.py` | `TransformerBlockConfig`, `LoRAConfig`, `RacgenConfig` (arbitrary $L$, presets, JSON I/O, exact KV math helpers) |
-| `src/racgen/cache.py` | `LayerKVCache`, `StackKVCache`, `RacgenKVCache` with exact byte accounting & Racgen lower-level discard enforcement |
-| `src/racgen/layers.py` | `RMSNorm`, `RotaryEmbedding`, `LoRALinear`, `CausalSelfAttention` (GQA + QK-Norm + SDPA), `SwiGLUMLP`, `TransformerBlock`, `CausalTransformerStack`, `ContextChunker`, `ContextConverter` |
-| `src/racgen/model.py` | `RacgenModel`, `VanillaCausalLM` (baseline), `RacgenOutput`, `RacgenGenerationState`, exact `prefill`, `decode_meta_block_racgen`, `decode_meta_block_hiergen`, `generate` |
-| `src/racgen/convert.py` | `ConversionSpec`, `inspect_hf_model`, `convert_from_hf_causal_lm`, `convert_from_toy_transformer`, `MoEFreezePolicy`, `HFHybridBackboneWrapper` |
-| `src/racgen/distill.py` | `MemoryWatchdog` (RAM/VRAM guardrails), `DistillConfig`, `RacgenDistillationTrainer` (3-stage loss, BF16, grad checkpointing, micro-batching, resumable checkpoints) |
-| `src/racgen/bench.py` | Stock vs Racgen HierGen vs Racgen recursive benchmark (TTFT, decode tok/s, peak KV bytes, TPM, WikiText-2 PPL, analytical 2K–1M scaling) |
+| `src/recgen/config.py` | `TransformerBlockConfig`, `LoRAConfig`, `RecGenConfig` (arbitrary $L$, presets, JSON I/O, exact KV math helpers) |
+| `src/recgen/cache.py` | `LayerKVCache`, `StackKVCache`, `RecGenKVCache` with exact byte accounting & RecGen lower-level discard enforcement |
+| `src/recgen/layers.py` | `RMSNorm`, `RotaryEmbedding`, `LoRALinear`, `CausalSelfAttention` (GQA + QK-Norm + SDPA), `SwiGLUMLP`, `TransformerBlock`, `CausalTransformerStack`, `ContextChunker`, `ContextConverter` |
+| `src/recgen/model.py` | `RecGenModel`, `VanillaCausalLM` (baseline), `RecGenOutput`, `RecGenGenerationState`, exact `prefill`, `decode_meta_block_recgen`, `decode_meta_block_hiergen`, `generate` |
+| `src/recgen/convert.py` | `ConversionSpec`, `inspect_hf_model`, `convert_from_hf_causal_lm`, `convert_from_toy_transformer`, `MoEFreezePolicy`, `HFHybridBackboneWrapper` |
+| `src/recgen/distill.py` | `MemoryWatchdog` (RAM/VRAM guardrails), `DistillConfig`, `RecGenDistillationTrainer` (3-stage loss, BF16, grad checkpointing, micro-batching, resumable checkpoints) |
+| `src/recgen/bench.py` | Stock vs RecGen HierGen vs RecGen recursive benchmark (TTFT, decode tok/s, peak KV bytes, TPM, WikiText-2 PPL, analytical 2K–1M scaling) |

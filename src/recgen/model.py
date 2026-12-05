@@ -1,4 +1,4 @@
-"""RACGEN hierarchical autoregressive model, HierGen/Racgen runtime, and Vanilla baseline."""
+"""RecGen hierarchical autoregressive model, HierGen/RecGen runtime, and Vanilla baseline."""
 
 from __future__ import annotations
 
@@ -10,9 +10,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from racgen.cache import RacgenKVCache, StackKVCache
-from racgen.config import RacgenConfig, TransformerBlockConfig
-from racgen.layers import (
+from recgen.cache import RecGenKVCache, StackKVCache
+from recgen.config import RecGenConfig, TransformerBlockConfig
+from recgen.layers import (
     CausalTransformerStack,
     ContextChunker,
     ContextConverter,
@@ -120,8 +120,8 @@ def _sample_from_logits(
 
 
 @dataclass
-class RacgenOutput:
-    """Outputs of a RACGEN forward pass."""
+class RecGenOutput:
+    """Outputs of a RecGen forward pass."""
 
     logits: torch.Tensor | None
     token_hiddens: torch.Tensor
@@ -134,24 +134,24 @@ class RacgenOutput:
 
 
 @dataclass
-class RacgenGenerationState:
+class RecGenGenerationState:
     """Persistent incremental state between meta-block decode steps."""
 
-    mode: Literal["racgen", "hiergen"]
-    kv_cache: RacgenKVCache
+    mode: Literal["recgen", "hiergen"]
+    kv_cache: RecGenKVCache
     current_top_state: torch.Tensor  # (batch, D_L) — X_g^(L) conditioning meta-block g+1
     total_tokens_seen: int
     trailing_tokens: torch.Tensor  # (batch, r) with 0 <= r < B for non-divisible prompts
     meta_blocks_decoded: int = 0
     lower_encoder_calls: int = 0
     top_encoder_calls: int = 0
-    racgen_updates: int = 0
+    recgen_updates: int = 0
     hiergen_updates: int = 0
     extra: dict[str, object] = field(default_factory=dict)
 
 
-class RacgenModel(nn.Module):
-    """Racgen hierarchical generation (arXiv:2512.20687).
+class RecGenModel(nn.Module):
+    """RecGen hierarchical generation (arXiv:2512.20687).
 
     Indexing & causality contract (0-based):
       - `logits[:, k]` predicts `input_ids[:, k]` using strictly `input_ids[:, :k]` (zero future
@@ -162,7 +162,7 @@ class RacgenModel(nn.Module):
 
     def __init__(
         self,
-        config: RacgenConfig,
+        config: RecGenConfig,
         top_encoder_override: nn.Module | None = None,
     ) -> None:
         super().__init__()
@@ -176,7 +176,7 @@ class RacgenModel(nn.Module):
         else:
             self.enc_embed = nn.Embedding(config.vocab_size, config.encoder_embed_dim)
 
-        # Optional projection when encoder_embed_dim != decoder_embed_dim (needed for L=1 Racgen
+        # Optional projection when encoder_embed_dim != decoder_embed_dim (needed for L=1 RecGen
         # and level-0 recursive cosine loss).
         if config.encoder_embed_dim != config.decoder_embed_dim:
             self.dec_to_enc_proj: nn.Module = nn.Linear(
@@ -214,7 +214,7 @@ class RacgenModel(nn.Module):
         self.start_latent = nn.Parameter(torch.zeros(top_dim))
         nn.init.normal_(self.start_latent, mean=0.0, std=0.02)
 
-        # Optional Token-Grounded Racgen feedback: pools realized token embeddings from completed
+        # Optional Token-Grounded RecGen feedback: pools realized token embeddings from completed
         # meta-block g into A_hat^(L)_{g+1} with zero lower-encoder KV overhead.
         if config.use_token_feedback:
             self.token_feedback_proj: nn.Module | None = nn.Linear(
@@ -334,7 +334,7 @@ class RacgenModel(nn.Module):
             calibrated["dec_token_adapter_norm_gain"] = safe_boundary_rms
         return calibrated
 
-    def _create_kv_cache(self, mode: Literal["racgen", "hiergen"] = "racgen") -> RacgenKVCache:
+    def _create_kv_cache(self, mode: Literal["recgen", "hiergen"] = "recgen") -> RecGenKVCache:
         """Create per-encoder caches via each encoder's `create_cache()` (supports hybrid adapters)."""
         enc_caches = []
         for idx, enc in enumerate(self.encoders):
@@ -342,7 +342,7 @@ class RacgenModel(nn.Module):
                 enc_caches.append(enc.create_cache())
             else:
                 enc_caches.append(StackKVCache.empty(self.config.encoders[idx].num_layers))
-        return RacgenKVCache.create(
+        return RecGenKVCache.create(
             tuple(e.num_layers for e in self.config.encoders),
             mode=mode,
             encoder_caches=enc_caches,
@@ -377,15 +377,15 @@ class RacgenModel(nn.Module):
     def _encode_blocks(
         self,
         input_ids: torch.Tensor,
-        kv_cache: RacgenKVCache | None = None,
+        kv_cache: RecGenKVCache | None = None,
         use_cache: bool = False,
         cache_top_only: bool = False,
-        state_counter: RacgenGenerationState | None = None,
+        state_counter: RecGenGenerationState | None = None,
     ) -> list[torch.Tensor]:
         """Run bottom-up hierarchical encoder on `input_ids` (length divisible by B).
 
         Returns `encoder_states` of length L+1: [X^(0), X^(1), ..., X^(L)].
-        When `cache_top_only=True` (Racgen prefill), lower encoders skip KV allocation entirely.
+        When `cache_top_only=True` (RecGen prefill), lower encoders skip KV allocation entirely.
         """
         bsz, seq_len = input_ids.shape
         B = self.meta_block_size
@@ -419,9 +419,9 @@ class RacgenModel(nn.Module):
     def _step_top_encoder(
         self,
         top_input_a: torch.Tensor,
-        kv_cache: RacgenKVCache | None = None,
+        kv_cache: RecGenKVCache | None = None,
         use_cache: bool = True,
-        state_counter: RacgenGenerationState | None = None,
+        state_counter: RecGenGenerationState | None = None,
     ) -> torch.Tensor:
         """Advance ONLY the coarsest context encoder F^(L) by one or more meta-block steps."""
         L = self.num_levels
@@ -442,7 +442,7 @@ class RacgenModel(nn.Module):
         self,
         lvl_idx: int,
         cond_latents: torch.Tensor,
-        kv_cache: RacgenKVCache | None = None,
+        kv_cache: RecGenKVCache | None = None,
     ) -> torch.Tensor:
         """Run latent decoder D^(l) (l = lvl_idx + 1 >= 2) using exact autoregressive Eq. (6).
 
@@ -490,7 +490,7 @@ class RacgenModel(nn.Module):
         self,
         cond_latents: torch.Tensor,
         target_input_ids: torch.Tensor,
-        kv_cache: RacgenKVCache | None = None,
+        kv_cache: RecGenKVCache | None = None,
     ) -> torch.Tensor:
         """Run token-level decoder D^(1) in parallel across all chunks with causal local attention.
 
@@ -522,7 +522,7 @@ class RacgenModel(nn.Module):
         self,
         top_cond: torch.Tensor,
         target_input_ids: torch.Tensor,
-        kv_cache: RacgenKVCache | None = None,
+        kv_cache: RecGenKVCache | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """Run full top-down decoder stack D^(L) -> ... -> D^(1) for teacher-forced scoring.
 
@@ -556,7 +556,7 @@ class RacgenModel(nn.Module):
         return total
 
     # ------------------------------------------------------------------
-    # Full Forward Pass (Training + Optional Stage-3 Racgen Rollout)
+    # Full Forward Pass (Training + Optional Stage-3 RecGen Rollout)
     # ------------------------------------------------------------------
 
     def forward(
@@ -566,15 +566,15 @@ class RacgenModel(nn.Module):
         return_states: bool = True,
         return_logits: bool = True,
         return_boundary_state: bool = False,
-        use_racgen_rollout: bool = False,
-        racgen_prob: float = 0.0,
-        racgen_prefix_blocks: int = 1,
-        detach_racgen_state: bool = False,
-    ) -> RacgenOutput:
-        """Run full causal RACGEN forward pass.
+        use_recgen_rollout: bool = False,
+        recgen_prob: float = 0.0,
+        recgen_prefix_blocks: int = 1,
+        detach_recgen_state: bool = False,
+    ) -> RecGenOutput:
+        """Run full causal RecGen forward pass.
 
         Supports arbitrary sequence lengths T >= 1 by right-padding internally to a multiple of B
-        for meta-block alignment, then slicing outputs back to T. Because RACGEN is strictly
+        for meta-block alignment, then slicing outputs back to T. Because RecGen is strictly
         causal, right-padding tokens NEVER leak into any valid position < T.
         """
         bsz, orig_len = input_ids.shape
@@ -597,7 +597,7 @@ class RacgenModel(nn.Module):
         start = self.start_latent.to(encoder_states[L].dtype).view(1, 1, -1).expand(bsz, 1, -1)
         top_state_out: torch.Tensor = encoder_states[L]
 
-        if not use_racgen_rollout and racgen_prob <= 0.0:
+        if not use_recgen_rollout and recgen_prob <= 0.0:
             # Standard parallel teacher-forced forward pass:
             # meta-block g (0-indexed) is conditioned on X_{g-1}^(L), with X_{-1}^(L) := start_latent.
             if num_blocks > 1:
@@ -607,23 +607,23 @@ class RacgenModel(nn.Module):
             token_hiddens, decoder_reconstructions = self._decode_top_down_all_levels(
                 top_cond, padded_ids
             )
-        elif detach_racgen_state:
-            # Fast 2-pass DAgger / scheduled-sampling Racgen training:
-            # Pass 1 (no_grad): simulate Racgen rollout and retain detached bottlenecks + CPU decisions.
+        elif detach_recgen_state:
+            # Fast 2-pass DAgger / scheduled-sampling RecGen training:
+            # Pass 1 (no_grad): simulate RecGen rollout and retain detached bottlenecks + CPU decisions.
             # Pass 2 (differentiable, 100% parallel): rebuild live teacher/chunker/feedback inputs
             # so chunkers[-1], token_feedback_proj, and teacher-forced lower encoders ALL receive gradients!
-            prefix_blocks = max(0, min(racgen_prefix_blocks, max(0, num_blocks - 1)))
+            prefix_blocks = max(0, min(recgen_prefix_blocks, max(0, num_blocks - 1)))
             enc_top_inputs = self.chunkers[L - 1](encoder_states[L - 1])  # (bsz, num_blocks, D_L)
             # Pre-draw branching decisions on CPU to avoid per-block GPU-CPU .item() syncs.
             use_rec_flags = [
-                bool(use_racgen_rollout or (torch.rand(()).item() < racgen_prob))
+                bool(use_recgen_rollout or (torch.rand(()).item() < recgen_prob))
                 for _ in range(prefix_blocks, max(prefix_blocks, num_blocks - 1))
             ]
             detached_bottlenecks: list[torch.Tensor | None] = []
 
             if num_blocks > 1:
                 with torch.no_grad():
-                    kv = self._create_kv_cache(mode="racgen")
+                    kv = self._create_kv_cache(mode="recgen")
                     if prefix_blocks > 0:
                         prefix_a = enc_top_inputs[:, :prefix_blocks, :].detach()
                         x_pre = self._step_top_encoder(prefix_a, kv_cache=kv, use_cache=True)
@@ -633,7 +633,7 @@ class RacgenModel(nn.Module):
 
                     for idx_g, g in enumerate(range(prefix_blocks, num_blocks - 1)):
                         if use_rec_flags[idx_g]:
-                            if L == 1 and self.config.grounded_l1_racgen:
+                            if L == 1 and self.config.grounded_l1_recgen:
                                 detached_bottlenecks.append(None)
                                 next_a = enc_top_inputs[:, g : g + 1, :].detach()
                             else:
@@ -681,14 +681,14 @@ class RacgenModel(nn.Module):
                 top_cond, padded_ids
             )
         else:
-            # Exact sequential Racgen rollout (full BPTT / exact numerical reference for inference equivalence).
-            prefix_blocks = max(0, min(racgen_prefix_blocks, num_blocks))
-            kv = self._create_kv_cache(mode="racgen")
+            # Exact sequential RecGen rollout (full BPTT / exact numerical reference for inference equivalence).
+            prefix_blocks = max(0, min(recgen_prefix_blocks, num_blocks))
+            kv = self._create_kv_cache(mode="recgen")
 
             # Prepare encoder top-level inputs A^(L) for optional scheduled mixing.
             enc_top_inputs = self.chunkers[L - 1](encoder_states[L - 1])  # (bsz, num_blocks, D_L)
             use_rec_flags = [
-                bool(use_racgen_rollout or (torch.rand(()).item() < racgen_prob))
+                bool(use_recgen_rollout or (torch.rand(()).item() < recgen_prob))
                 for _ in range(prefix_blocks, max(prefix_blocks, num_blocks - 1))
             ]
 
@@ -720,7 +720,7 @@ class RacgenModel(nn.Module):
 
                 if g < num_blocks - 1:
                     use_rec = use_rec_flags[idx_g]
-                    if use_rec and not (L == 1 and self.config.grounded_l1_racgen):
+                    if use_rec and not (L == 1 and self.config.grounded_l1_recgen):
                         bottleneck_rec = recons_g[L - 1]
                         if L == 1 and bottleneck_rec.shape[-1] != self.config.encoder_embed_dim:
                             bottleneck_rec = self.dec_to_enc_proj(bottleneck_rec)
@@ -779,7 +779,7 @@ class RacgenModel(nn.Module):
                 ce_loss = logits[:, :0, :].sum().float()
             total_loss = ce_loss + self.config.recursive_loss_weight * rec_loss
 
-        return RacgenOutput(
+        return RecGenOutput(
             logits=logits,
             token_hiddens=normed_hiddens,
             encoder_states=encoder_states if return_states else None,
@@ -791,18 +791,18 @@ class RacgenModel(nn.Module):
         )
 
     # ------------------------------------------------------------------
-    # Incremental Inference: Prefill + HierGen / Racgen Meta-Block Decode
+    # Incremental Inference: Prefill + HierGen / RecGen Meta-Block Decode
     # ------------------------------------------------------------------
 
     @torch.no_grad()
     def prefill(
         self,
         input_ids: torch.Tensor,
-        mode: Literal["racgen", "hiergen"] = "racgen",
-    ) -> RacgenGenerationState:
+        mode: Literal["recgen", "hiergen"] = "recgen",
+    ) -> RecGenGenerationState:
         """One-time hierarchical prefill on an arbitrary-length prompt.
 
-        In `racgen` mode, encoder KV caches for levels 1..L-1 are immediately discarded so ONLY
+        In `recgen` mode, encoder KV caches for levels 1..L-1 are immediately discarded so ONLY
         KV^(L) persists on device during generation.
         """
         bsz, prompt_len = input_ids.shape
@@ -813,7 +813,7 @@ class RacgenModel(nn.Module):
         kv = self._create_kv_cache(mode=mode)
         start = self.start_latent.view(1, -1).expand(bsz, -1).clone()
 
-        state = RacgenGenerationState(
+        state = RecGenGenerationState(
             mode=mode,
             kv_cache=kv,
             current_top_state=start,
@@ -826,12 +826,12 @@ class RacgenModel(nn.Module):
                 input_ids[:, :full_len],
                 kv_cache=kv,
                 use_cache=True,
-                cache_top_only=(mode == "racgen"),
+                cache_top_only=(mode == "recgen"),
                 state_counter=state,
             )
             state.current_top_state = enc_states[-1][:, -1, :].clone()
 
-        if mode == "racgen":
+        if mode == "recgen":
             kv.discard_lower_encoder_caches()
             # Reset decode-phase counter so tests can strictly assert 0 lower-encoder calls after prefill.
             state.lower_encoder_calls = 0
@@ -842,7 +842,7 @@ class RacgenModel(nn.Module):
     def _top_down_meta_block_generate(
         self,
         top_state: torch.Tensor,
-        kv_cache: RacgenKVCache,
+        kv_cache: RecGenKVCache,
         known_prefix_tokens: torch.Tensor | None = None,
         forced_tokens: torch.Tensor | None = None,
         temperature: float = 0.0,
@@ -943,22 +943,22 @@ class RacgenModel(nn.Module):
         return tokens, logits, bottleneck_recon
 
     @torch.no_grad()
-    def _commit_meta_block_racgen(
+    def _commit_meta_block_recgen(
         self,
-        state: RacgenGenerationState,
+        state: RecGenGenerationState,
         tokens: torch.Tensor,
         bottleneck_recon: torch.Tensor,
         bottleneck_override: torch.Tensor | None = None,
     ) -> None:
-        """Commit one complete realized meta-block into the top-level Racgen encoder state."""
+        """Commit one complete realized meta-block into the top-level RecGen encoder state."""
         state.trailing_tokens = tokens[:, :0]
         if bottleneck_override is not None:
             src = bottleneck_override
             if self.num_levels == 1 and src.shape[-1] != self.config.encoder_embed_dim:
                 src = self.dec_to_enc_proj(src)
             a_hat = self.chunkers[-1](src)
-        elif self.num_levels == 1 and self.config.grounded_l1_racgen:
-            # Grounded L=1 Racgen: exact token embeddings through C^(1) -> F^(1) (0 lower KV, 0 drift).
+        elif self.num_levels == 1 and self.config.grounded_l1_recgen:
+            # Grounded L=1 RecGen: exact token embeddings through C^(1) -> F^(1) (0 lower KV, 0 drift).
             a_hat = self.chunkers[0](self.enc_embed(tokens))
         else:
             src = bottleneck_recon
@@ -973,12 +973,12 @@ class RacgenModel(nn.Module):
         state.current_top_state = x_next[:, -1, :]
         state.total_tokens_seen += self.meta_block_size
         state.meta_blocks_decoded += 1
-        state.racgen_updates += 1
+        state.recgen_updates += 1
 
     @torch.no_grad()
     def _commit_meta_block_hiergen(
         self,
-        state: RacgenGenerationState,
+        state: RecGenGenerationState,
         tokens: torch.Tensor,
     ) -> None:
         """Commit one complete realized meta-block via bottom-up HierGen encoding."""
@@ -992,20 +992,20 @@ class RacgenModel(nn.Module):
         state.hiergen_updates += 1
 
     @torch.no_grad()
-    def decode_meta_block_racgen(
+    def decode_meta_block_recgen(
         self,
-        state: RacgenGenerationState,
+        state: RecGenGenerationState,
         forced_tokens: torch.Tensor | None = None,
         temperature: float = 0.0,
         top_k: int | None = None,
         bottleneck_override: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Execute one exact Racgen meta-block decode step (Paper Algorithm 2).
+        """Execute one exact RecGen meta-block decode step (Paper Algorithm 2).
 
         Zero calls to lower-level encoders E^(1)..E^(L-1). Only top-level KV^(L) grows by 1 unit.
         """
-        if state.mode != "racgen":
-            raise ValueError(f"Expected state.mode='racgen', got {state.mode!r}")
+        if state.mode != "recgen":
+            raise ValueError(f"Expected state.mode='recgen', got {state.mode!r}")
 
         prefix = state.trailing_tokens if state.trailing_tokens.shape[1] > 0 else None
         tokens, logits, bottleneck_recon = self._top_down_meta_block_generate(
@@ -1016,7 +1016,7 @@ class RacgenModel(nn.Module):
             temperature=temperature,
             top_k=top_k,
         )
-        self._commit_meta_block_racgen(
+        self._commit_meta_block_recgen(
             state, tokens, bottleneck_recon, bottleneck_override=bottleneck_override
         )
         return tokens, logits, bottleneck_recon
@@ -1024,7 +1024,7 @@ class RacgenModel(nn.Module):
     @torch.no_grad()
     def decode_meta_block_hiergen(
         self,
-        state: RacgenGenerationState,
+        state: RecGenGenerationState,
         forced_tokens: torch.Tensor | None = None,
         temperature: float = 0.0,
         top_k: int | None = None,
@@ -1053,8 +1053,8 @@ class RacgenModel(nn.Module):
         self,
         input_ids: torch.Tensor,
         prefix_len: int = 0,
-        mode: Literal["hiergen", "racgen"] = "hiergen",
-    ) -> tuple[torch.Tensor, RacgenGenerationState]:
+        mode: Literal["hiergen", "recgen"] = "hiergen",
+    ) -> tuple[torch.Tensor, RecGenGenerationState]:
         """Score a complete sequence `input_ids` (length divisible by B) incrementally after `prefix_len`.
 
         Returns per-token logits for positions `[prefix_blocks * B : T]` and the final state.
@@ -1074,8 +1074,8 @@ class RacgenModel(nn.Module):
         logits_blocks: list[torch.Tensor] = []
         for g in range(start_block, total_blocks):
             blk = input_ids[:, g * B : (g + 1) * B]
-            if mode == "racgen":
-                _, blk_logits, _ = self.decode_meta_block_racgen(state, forced_tokens=blk)
+            if mode == "recgen":
+                _, blk_logits, _ = self.decode_meta_block_recgen(state, forced_tokens=blk)
             else:
                 _, blk_logits, _ = self.decode_meta_block_hiergen(state, forced_tokens=blk)
             logits_blocks.append(blk_logits)
@@ -1125,7 +1125,7 @@ class RacgenModel(nn.Module):
     @torch.no_grad()
     def _stream_from_state(
         self,
-        state: RacgenGenerationState,
+        state: RecGenGenerationState,
         max_new_tokens: int,
         temperature: float = 0.0,
         top_k: int | None = None,
@@ -1166,8 +1166,8 @@ class RacgenModel(nn.Module):
                 committed_blk = blk_tokens.clone()
                 if emitted > 0:
                     committed_blk[:, skip_prompt_prefix:] = new_part
-                if state.mode == "racgen":
-                    self._commit_meta_block_racgen(state, committed_blk, bottleneck_recon)
+                if state.mode == "recgen":
+                    self._commit_meta_block_recgen(state, committed_blk, bottleneck_recon)
                 else:
                     self._commit_meta_block_hiergen(state, committed_blk)
             else:
@@ -1185,13 +1185,13 @@ class RacgenModel(nn.Module):
     @torch.no_grad()
     def continue_generate(
         self,
-        state: RacgenGenerationState,
+        state: RecGenGenerationState,
         max_new_tokens: int,
         temperature: float = 0.0,
         top_k: int | None = None,
         eos_token_id: int | None = None,
-    ) -> tuple[torch.Tensor, RacgenGenerationState]:
-        """Resume generation seamlessly from a previously returned `RacgenGenerationState`."""
+    ) -> tuple[torch.Tensor, RecGenGenerationState]:
+        """Resume generation seamlessly from a previously returned `RecGenGenerationState`."""
         bsz = state.current_top_state.shape[0]
         device = state.current_top_state.device
         chunks: list[torch.Tensor] = []
@@ -1212,11 +1212,11 @@ class RacgenModel(nn.Module):
         self,
         input_ids: torch.Tensor,
         max_new_tokens: int,
-        mode: Literal["racgen", "hiergen"] = "racgen",
+        mode: Literal["recgen", "hiergen"] = "recgen",
         temperature: float = 0.0,
         top_k: int | None = None,
         eos_token_id: int | None = None,
-    ) -> tuple[torch.Tensor, RacgenGenerationState]:
+    ) -> tuple[torch.Tensor, RecGenGenerationState]:
         """Generate up to `max_new_tokens` tokens from an arbitrary-length prompt."""
         state = self.prefill(input_ids, mode=mode)
         if max_new_tokens <= 0:
@@ -1238,7 +1238,7 @@ class RacgenModel(nn.Module):
         self,
         input_ids: torch.Tensor,
         max_new_tokens: int,
-        mode: Literal["racgen", "hiergen"] = "racgen",
+        mode: Literal["recgen", "hiergen"] = "recgen",
         temperature: float = 0.0,
         top_k: int | None = None,
         eos_token_id: int | None = None,

@@ -14,8 +14,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from racgen.distill import MemoryWatchdog
-from racgen.teacher_cache import build_memmap_corpus, build_teacher_cache
+from recgen.distill import MemoryWatchdog
+from recgen.teacher_cache import build_memmap_corpus, build_teacher_cache
 from run_r9700_poc import acquire_r9700_lock
 
 

@@ -1,4 +1,4 @@
-"""CPU-only paired evaluation of a reloaded grounded L1/B4 RACGEN checkpoint."""
+"""CPU-only paired evaluation of a reloaded grounded L1/B4 RecGen checkpoint."""
 import argparse
 import hashlib
 import html
@@ -23,12 +23,12 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from racgen.bench import BenchRow, format_markdown_table
-from racgen.config import RacgenConfig
-from racgen.distill import MemoryWatchdog
-from racgen.eval_harness import bootstrap_paired_excess_nll
-from racgen.layers import RMSNorm
-from racgen.model import RacgenModel
+from recgen.bench import BenchRow, format_markdown_table
+from recgen.config import RecGenConfig
+from recgen.distill import MemoryWatchdog
+from recgen.eval_harness import bootstrap_paired_excess_nll
+from recgen.layers import RMSNorm
+from recgen.model import RecGenModel
 
 PROMPTS = [
     "Explain in simple terms how photosynthesis converts sunlight into energy in plants:\n",
@@ -42,32 +42,32 @@ WIKI = Path("data/wikitext-2-raw/wiki.test.raw")
 
 def load_checkpoint(path, stock):
     if path.is_dir():
-        path = next((path / n for n in ("model_bf16.pt", "model.pt", "racgen_bf16.pt", "best_weights.pt")
-                     if (path / n).is_file()), path / "racgen_bf16.pt")
+        path = next((path / n for n in ("model_bf16.pt", "model.pt", "recgen_bf16.pt", "best_weights.pt")
+                     if (path / n).is_file()), path / "recgen_bf16.pt")
     payload = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
     weights = payload.get("model_state_dict", payload)
-    config_path = next((d / "racgen_config.json" for d in [path.parent, path.parent.parent]
-                        if (d / "racgen_config.json").exists()), None)
-    if "racgen_config" in payload or config_path:
-        cfg = (RacgenConfig.from_dict(payload["racgen_config"]) if "racgen_config" in payload
-               else RacgenConfig.load_json(config_path))
-        model = RacgenModel(cfg)
+    config_path = next((d / "recgen_config.json" for d in [path.parent, path.parent.parent]
+                        if (d / "recgen_config.json").exists()), None)
+    if "recgen_config" in payload or config_path:
+        cfg = (RecGenConfig.from_dict(payload["recgen_config"]) if "recgen_config" in payload
+               else RecGenConfig.load_json(config_path))
+        model = RecGenModel(cfg)
     else:
         # The trainer can save a bare best_weights.pt before its first configured export.
-        from racgen.convert import ConversionSpec, convert_from_hf_causal_lm
-        from racgen.config import LoRAConfig
+        from recgen.convert import ConversionSpec, convert_from_hf_causal_lm
+        from recgen.config import LoRAConfig
         layers = {key.split(".")[3] for key in weights if key.startswith("decoders.0.layers.")}
         adapters = [(key, value) for key, value in weights.items() if key.endswith(".lora_a")]
         spec = ConversionSpec(chunk_sizes=(4,), converter_prefix_lengths=(2,),
                               decoder_layers=(len(layers),),
                               encoder_layers=(stock.config.num_hidden_layers-len(layers),),
-                              grounded_l1_racgen=True, lora=LoRAConfig(
+                              grounded_l1_recgen=True, lora=LoRAConfig(
                                   enabled=bool(adapters), rank=adapters[0][1].shape[0] if adapters else 0,
                                   alpha=64., target_modules=tuple(sorted({key.split(".")[-2]
                                                                         for key, _ in adapters}))))
         model, _ = convert_from_hf_causal_lm(stock, spec)
         cfg = model.config
-    if tuple(cfg.chunk_sizes) != (4,) or not cfg.grounded_l1_racgen:
+    if tuple(cfg.chunk_sizes) != (4,) or not cfg.grounded_l1_recgen:
         raise ValueError("This evaluation requires grounded L1 with block size 4.")
     if "decoders.0.norm.weight" in weights:
         model.decoders[0].norm = RMSNorm(cfg.decoder_embed_dim, eps=cfg.rms_norm_eps)
@@ -84,7 +84,7 @@ def parity(model, ids):
     changed = original.clone()
     changed[0, 7] = (changed[0, 7] + 1) % model.config.vocab_size
     logits = {}
-    for mode in ("hiergen", "racgen"):
+    for mode in ("hiergen", "recgen"):
         logits[mode] = [model.score_stepwise(x, prefix_len=4, mode=mode)[0].float()
                         for x in (original, changed)]
     hier, rec = logits.values()
@@ -109,7 +109,7 @@ def score(model, ids, mode):
         elif mode == "hiergen":
             logits = model(x, return_states=False).logits[:, 32:]
         else:
-            logits = model.score_stepwise(x, prefix_len=32, mode="racgen")[0]
+            logits = model.score_stepwise(x, prefix_len=32, mode="recgen")[0]
         losses = F.cross_entropy(logits[0].float(), window[32:], reduction="none")
         per_offset = losses.double().reshape(-1, 4).sum(dim=0)
         sums.append(per_offset.sum().item())
@@ -137,7 +137,7 @@ def generate(model, prompt, mode, limit, stop_ids):
             cache = out.past_key_values
         logits = out.logits
     else:
-        state = model.prefill(prompt, mode="racgen")
+        state = model.prefill(prompt, mode="recgen")
     while len(tokens) < limit:
         if mode == "stock":
             if tokens:
@@ -148,7 +148,7 @@ def generate(model, prompt, mode, limit, stop_ids):
             block = [token.item()]
         else:
             trailing = state.trailing_tokens.shape[1]
-            block = model.decode_meta_block_racgen(state, temperature=0.0)[0][0, trailing:].tolist()
+            block = model.decode_meta_block_recgen(state, temperature=0.0)[0][0, trailing:].tolist()
         if first is None:
             first = time.perf_counter()
             first_count = min(len(block), limit)
@@ -174,7 +174,7 @@ def markdown(report):
     lines = ["# Paired Qwen3-0.6B evaluation", "", f"Checkpoint: `{report['checkpoint']}`",
              "", f"Grounded parity and G1 fork passed: **{g['passed']}**. Maximum logit difference "
              f"{g['max_abs_diff']:.6g}. Changing token 7 shifted token 8 logits by "
-             f"{g['hier_shift']:.6g} (HierGen) and {g['rec_shift']:.6g} (Racgen), "
+             f"{g['hier_shift']:.6g} (HierGen) and {g['rec_shift']:.6g} (RecGen), "
              f"with maximum shift difference {g['shift_max_abs_diff']:.6g}."]
     for name, modes in report["paired"].items():
         lines.extend(["", f"## {name}", "", f"{len(modes['stock']['window_counts'])} paired 512-token windows, "
@@ -188,8 +188,8 @@ def markdown(report):
                          " | ".join(f"{p:.2f}" for p in r["offset_ppl"].values()) + " |")
     for s in report["samples"]:
         lines += ["", f"<h3>Prompt</h3><pre>{html.escape(s['prompt'])}</pre>", "",
-                  "<table><tr><th>Stock Qwen3</th><th>Grounded Racgen</th></tr><tr>"]
-        for mode in ("stock", "racgen"):
+                  "<table><tr><th>Stock Qwen3</th><th>Grounded RecGen</th></tr><tr>"]
+        for mode in ("stock", "recgen"):
             v = s[mode]
             lines.append(f"<td>{v['ttft_ms']:.1f} ms TTFT, {v['tok_s']:.2f} tok/s overall"
                          f"<pre>{html.escape(v['text'])}</pre></td>")
@@ -230,13 +230,13 @@ def main():
         raise ValueError("Insufficient tokens for requested paired windows")
     stock = AutoModelForCausalLM.from_pretrained(args.model_dir, dtype=torch.bfloat16,
                                                  local_files_only=True, attn_implementation="sdpa").eval()
-    racgen = load_checkpoint(args.ckpt_dir, stock)
+    recgen = load_checkpoint(args.ckpt_dir, stock)
     report = dict(checkpoint=str(args.ckpt_dir.resolve()), model=str(args.model_dir.resolve()),
-                  parity=parity(racgen, c4), paired={}, samples=[], speed=[])
+                  parity=parity(recgen, c4), paired={}, samples=[], speed=[])
     for name, ids in (("WikiText-2 test", wiki[:n]), ("C4 test", c4[:n])):
         modes = {}
-        for mode in ("stock", "hiergen", "racgen"):
-            item = score(stock if mode == "stock" else racgen, ids, mode)
+        for mode in ("stock", "hiergen", "recgen"):
+            item = score(stock if mode == "stock" else recgen, ids, mode)
             modes[mode] = item
             item["paired_bootstrap"] = bootstrap_paired_excess_nll(item, modes["stock"])
         report["paired"][name] = modes
@@ -245,7 +245,7 @@ def main():
     for prompt in PROMPTS:
         ids = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).input_ids
         sample = dict(prompt=prompt)
-        for mode, model in (("stock", stock), ("racgen", racgen)):
+        for mode, model in (("stock", stock), ("recgen", recgen)):
             result = generate(model, ids, mode, 160, stop_ids)
             result["text"] = tokenizer.decode(result["ids"], skip_special_tokens=False,
                                               clean_up_tokenization_spaces=False)
@@ -253,7 +253,7 @@ def main():
         report["samples"].append(sample)
     if args.with_speed_bench:
         for size in (2048, 16384, 32768, 65536):
-            for mode, model in (("stock", stock), ("racgen", racgen)):
+            for mode, model in (("stock", stock), ("recgen", recgen)):
                 # Reserve headroom for cached keys/values, reallocation and attention workspace.
                 cfg = stock.config
                 kv_bytes = (size + 64) * 2 * cfg.num_hidden_layers * cfg.num_key_value_heads * cfg.head_dim * 2

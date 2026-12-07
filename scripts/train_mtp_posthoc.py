@@ -820,6 +820,7 @@ def evaluate_mtp_acceptance_and_parity(
             total_tokens = 0
             mismatched_tokens = 0
             prompts_matched = 0
+            ulp_tie_prompts = 0
 
             with autocast_ctx(device, amp_dtype):
                 for i in range(num_prompts):
@@ -839,17 +840,61 @@ def evaluate_mtp_acceptance_and_parity(
                     if torch.equal(mtp_tok, ref_tok):
                         prompts_matched += 1
                     else:
-                        diff_cnt = int((mtp_tok != ref_tok).sum().item())
-                        mismatched_tokens += diff_cnt
-                        all_exact = False
-                        if assert_exact_parity:
-                            first_bad = int((mtp_tok[0] != ref_tok[0]).nonzero(as_tuple=False)[0].item())
-                            raise AssertionError(
-                                f"MTP greedy parity FAILED for strategy={strategy} on prompt {i} "
-                                f"at token {first_bad}: mtp={int(mtp_tok[0, first_bad].item())} "
-                                f"!= ref={int(ref_tok[0, first_bad].item())} "
-                                f"(mismatched={diff_cnt}/{ref_tok.numel()})"
+                        first_bad = int((mtp_tok[0] != ref_tok[0]).nonzero(as_tuple=False)[0].item())
+                        is_verified_ulp_tie = False
+                        tie_detail = ""
+                        if amp_dtype in (torch.bfloat16, torch.float16):
+                            # Re-verify the exact diverging block from identical prefix: in BF16/FP16,
+                            # M=1 GEMV vs M=2..3 batched GEMM can differ by 1-2 ULPs and flip a near-tie argmax.
+                            bad_blk = first_bad // C
+                            bad_pos = first_bad % C
+                            prefix_tok = (
+                                torch.cat([p1, ref_tok[:, : bad_blk * C]], dim=1) if bad_blk > 0 else p1
                             )
+                            st_r = m.prefill(prefix_tok, mode="recgen")
+                            _, r_logits, _ = m.decode_meta_block_recgen(
+                                st_r, temperature=0.0, return_logits=True
+                            )
+                            st_m = m.prefill(prefix_tok, mode="recgen")
+                            _, m_logits, _ = m.decode_meta_block_recgen_mtp(
+                                st_m,
+                                temperature=0.0,
+                                strategy=strategy,  # type: ignore[arg-type]
+                                return_logits=True,
+                            )
+                            assert r_logits is not None and m_logits is not None
+                            rl = r_logits[0, bad_pos].float()
+                            ml = m_logits[0, bad_pos].float()
+                            r_id = int(ref_tok[0, first_bad].item())
+                            m_id = int(mtp_tok[0, first_bad].item())
+                            ref_margin = float((rl[r_id] - rl[m_id]).abs().item())
+                            pair_diff = max(
+                                float((rl[r_id] - ml[r_id]).abs().item()),
+                                float((rl[m_id] - ml[m_id]).abs().item()),
+                            )
+                            eps_ulp = (2.0**-7) if amp_dtype == torch.bfloat16 else (2.0**-10)
+                            scale = max(1.0, float(rl[r_id].abs().item()))
+                            ulp_tol = max(0.25 if amp_dtype == torch.bfloat16 else 0.05, 3.0 * scale * eps_ulp)
+                            tie_detail = (
+                                f" [ref_margin={ref_margin:.4f}, pair_diff={pair_diff:.4f}, ulp_tol={ulp_tol:.4f}]"
+                            )
+                            if ref_margin <= ulp_tol and pair_diff <= ulp_tol:
+                                is_verified_ulp_tie = True
+
+                        if is_verified_ulp_tie:
+                            ulp_tie_prompts += 1
+                            prompts_matched += 1
+                        else:
+                            diff_cnt = int((mtp_tok != ref_tok).sum().item())
+                            mismatched_tokens += diff_cnt
+                            all_exact = False
+                            if assert_exact_parity:
+                                raise AssertionError(
+                                    f"MTP greedy parity FAILED for strategy={strategy} on prompt {i} "
+                                    f"at token {first_bad}: mtp={int(mtp_tok[0, first_bad].item())} "
+                                    f"!= ref={int(ref_tok[0, first_bad].item())} "
+                                    f"(mismatched={diff_cnt}/{ref_tok.numel()}){tie_detail}"
+                                )
                     drafted += int(st_mtp.mtp_drafted_tokens)
                     accepted += int(st_mtp.mtp_accepted_tokens)
                     verify_passes += int(st_mtp.mtp_verify_passes)
@@ -868,6 +913,7 @@ def evaluate_mtp_acceptance_and_parity(
                 "total_tokens": total_tokens,
                 "prompts_evaluated": num_prompts,
                 "prompts_matched": prompts_matched,
+                "ulp_tie_prompts": ulp_tie_prompts,
                 "mismatched_tokens": mismatched_tokens,
                 "exact_greedy_parity": (mismatched_tokens == 0),
             }

@@ -9,6 +9,15 @@ from pathlib import Path
 from typing import Any, Literal
 
 
+def _layer_indices(indices, num_layers: int, name: str) -> tuple[int, ...]:
+    indices = tuple(indices)
+    if any(type(i) is not int or not 0 <= i < num_layers for i in indices):
+        raise ValueError(f"{name} must contain layer indices in [0, {num_layers})")
+    if len(set(indices)) != len(indices):
+        raise ValueError(f"{name} contains duplicate layers")
+    return indices
+
+
 @dataclass
 class TransformerBlockConfig:
     """Configuration for a causal LLaMA/Qwen-style Transformer stack."""
@@ -28,8 +37,13 @@ class TransformerBlockConfig:
     qk_norm: bool = False
     mlp_bias: bool = False
     dropout: float = 0.0
+    sliding_window: int | None = None
+    global_layer_indices: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.sliding_window is not None and (type(self.sliding_window) is not int or self.sliding_window < 1):
+            raise ValueError("sliding_window must be a positive integer")
+        self.global_layer_indices = _layer_indices(self.global_layer_indices, self.num_layers, "global_layer_indices")
         if self.hidden_size <= 0 or self.intermediate_size <= 0 or self.num_layers <= 0:
             raise ValueError(
                 f"hidden_size ({self.hidden_size}), intermediate_size ({self.intermediate_size}), "
@@ -71,6 +85,22 @@ class TransformerBlockConfig:
         """Exact bytes stored in KV cache for 1 sequence position across all layers."""
         return self.num_layers * 2 * self.num_key_value_heads * self.head_dim * dtype_bytes
 
+    def window_for_layer(self, index: int) -> int | None:
+        return None if index in self.global_layer_indices else self.sliding_window
+
+    def retained_kv_bytes(self, positions: int, dtype_bytes: int) -> int:
+        per_layer = self.kv_bytes_per_position(dtype_bytes) // self.num_layers
+        global_layers = len(self.global_layer_indices)
+        local_len = positions if self.sliding_window is None else min(positions, self.sliding_window)
+        return per_layer * (global_layers * positions + (self.num_layers - global_layers) * local_len)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "TransformerBlockConfig":
+        return cls(**data)
+
 
 @dataclass
 class LoRAConfig:
@@ -110,6 +140,10 @@ class RecGenConfig:
     tie_word_embeddings: bool = False
     tie_encoder_decoder_embeddings: bool = True
     use_token_adapter: bool = False
+    token_adapter_type: Literal["linear", "swiglu_residual"] = "linear"
+    token_adapter_hidden_dim: int | None = None
+    decoder_overlap_tokens: int = 0
+    early_token_layers: int = 0
     use_token_feedback: bool = False
     grounded_l1_recgen: bool = False
     recursive_loss_weight: float = 0.3
@@ -117,6 +151,9 @@ class RecGenConfig:
     lora: LoRAConfig = field(default_factory=LoRAConfig)
     backbone_mode: Literal["native", "hf_hybrid"] = "native"
     source_model_name: str | None = None
+    encoder_tap_layers: tuple[int, ...] = ()
+    mtp_draft_steps: int = 0
+    mtp_hidden_dim: int | None = None
 
     def __post_init__(self) -> None:
         self.chunk_sizes = tuple(int(c) for c in self.chunk_sizes)
@@ -157,6 +194,18 @@ class RecGenConfig:
                 f"must both have length num_levels ({L})"
             )
 
+        self.encoder_tap_layers = _layer_indices(self.encoder_tap_layers, self.encoders[-1].num_layers, "encoder_tap_layers")
+        if self.encoder_tap_layers and (L != 1 or self.converter_prefix_lengths[0] % len(self.encoder_tap_layers)):
+            raise ValueError("encoder_tap_layers requires L=1 and an equal number of prefix slots per tap")
+        if self.backbone_mode == "hf_hybrid" and (self.encoder_tap_layers or self.encoders[-1].sliding_window is not None):
+            raise ValueError("Encoder taps and custom attention windows require a native top encoder")
+        if type(self.mtp_draft_steps) is not int or not 0 <= self.mtp_draft_steps < self.chunk_sizes[0]:
+            raise ValueError("mtp_draft_steps must be an integer between zero and chunk_sizes[0] - 1")
+        if self.mtp_draft_steps and L != 1:
+            raise ValueError("In-block MTP requires L=1")
+        if self.mtp_hidden_dim is not None and (type(self.mtp_hidden_dim) is not int or self.mtp_hidden_dim < 1):
+            raise ValueError("mtp_hidden_dim must be a positive integer")
+
         # Validate inter-level dimensions.
         prev_enc_dim = self.encoder_embed_dim
         for lvl_idx in range(L):
@@ -186,6 +235,24 @@ class RecGenConfig:
                 f"encoder_embed_dim ({self.encoder_embed_dim}) == "
                 f"decoder_embed_dim ({self.decoder_embed_dim})"
             )
+        if self.token_adapter_type not in ("linear", "swiglu_residual"):
+            raise ValueError(
+                f"token_adapter_type must be 'linear' or 'swiglu_residual', got {self.token_adapter_type!r}"
+            )
+        if self.token_adapter_hidden_dim is not None and self.token_adapter_hidden_dim <= 0:
+            raise ValueError(
+                f"token_adapter_hidden_dim must be positive when set, got {self.token_adapter_hidden_dim}"
+            )
+        if self.decoder_overlap_tokens < 0 or self.decoder_overlap_tokens > self.chunk_sizes[0]:
+            raise ValueError(
+                f"decoder_overlap_tokens ({self.decoder_overlap_tokens}) must be in [0, chunk_sizes[0]={self.chunk_sizes[0]}]"
+            )
+        if self.decoder_overlap_tokens > 0 and L != 1:
+            raise ValueError(
+                f"decoder_overlap_tokens > 0 currently requires L=1, got L={L}"
+            )
+        if self.early_token_layers < 0:
+            raise ValueError(f"early_token_layers must be >= 0, got {self.early_token_layers}")
 
     @property
     def num_levels(self) -> int:
@@ -212,12 +279,12 @@ class RecGenConfig:
         total = 0
         if mode == "recgen":
             n_top = seq_len // self.meta_block_size
-            total = batch_size * n_top * self.encoders[-1].kv_bytes_per_position(dtype_bytes)
+            total = batch_size * self.encoders[-1].retained_kv_bytes(n_top, dtype_bytes)
         elif mode == "hiergen":
             encoded_len = (seq_len // self.meta_block_size) * self.meta_block_size
             for lvl_idx, enc_cfg in enumerate(self.encoders):
                 n_units = encoded_len // self.cumulative_compression(lvl_idx + 1)
-                total += batch_size * n_units * enc_cfg.kv_bytes_per_position(dtype_bytes)
+                total += batch_size * enc_cfg.retained_kv_bytes(n_units, dtype_bytes)
         else:
             raise ValueError(f"Unknown mode: {mode}")
         return total
@@ -232,13 +299,23 @@ class RecGenConfig:
         for lvl_idx, dec_cfg in enumerate(self.decoders):
             # Number of parallel chunks decoded simultaneously at this level inside one meta-block.
             parallel_chunks = math.prod(self.chunk_sizes[lvl_idx + 1 :]) if lvl_idx + 1 < self.num_levels else 1
-            window = self.converter_prefix_lengths[lvl_idx] + self.chunk_sizes[lvl_idx] - 1
+            overlap = self.decoder_overlap_tokens if lvl_idx == 0 else 0
+            window = self.converter_prefix_lengths[lvl_idx] + overlap + self.chunk_sizes[lvl_idx] - 1
             lvl_bytes = (
                 batch_size
                 * parallel_chunks
                 * window
                 * dec_cfg.kv_bytes_per_position(dtype_bytes)
             )
+            if lvl_idx == 0 and self.early_token_layers > 0:
+                early_window = overlap + self.chunk_sizes[0] - 1
+                early_cfg = replace(dec_cfg, num_layers=self.early_token_layers)
+                lvl_bytes += (
+                    batch_size
+                    * parallel_chunks
+                    * early_window
+                    * early_cfg.kv_bytes_per_position(dtype_bytes)
+                )
             peak = max(peak, lvl_bytes)
         return peak
 

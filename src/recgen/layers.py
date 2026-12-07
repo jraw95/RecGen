@@ -50,6 +50,22 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("_sin_cached", torch.empty(0), persistent=False)
         self._build_cache(min(max_position_embeddings, 16_384))
 
+    def _apply(self, fn):
+        # Astra-8 P2 #7: keep RoPE master trig tables in FP32 across module .bfloat16()/.half() casts.
+        # Apply `fn` normally so device transfers happen, then restore FP32 if a floating downcast occurred.
+        super()._apply(fn)
+        dev = self.inv_freq.device
+        if self.inv_freq.dtype != torch.float32 or (self._cos_cached.numel() > 0 and self._cos_cached.dtype != torch.float32):
+            with torch.inference_mode(False), torch.no_grad(), torch.amp.autocast(device_type=dev.type, enabled=False):
+                self.inv_freq = (
+                    1.0 / (self.base ** (torch.arange(0, self.rotary_dim, 2, device=dev, dtype=torch.float32) / self.rotary_dim))
+                )
+                cached_len = self._max_seq_len_cached
+                self._max_seq_len_cached = 0
+                if cached_len > 0:
+                    self._build_cache(cached_len, device=dev)
+        return self
+
     def _build_cache(self, seq_len: int, device: torch.device | None = None) -> None:
         target_dev = device if device is not None else self.inv_freq.device
         same_dev = self._cos_cached.numel() > 0 and self._cos_cached.device == target_dev
@@ -150,12 +166,10 @@ class LoRALinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x.to(self.base.weight.dtype) if x.dtype != self.base.weight.dtype else x)
         dx = self.dropout(x)
-        if dx.dtype != self.lora_a.dtype:
-            dx = dx.to(self.lora_a.dtype)
-        delta = F.linear(F.linear(dx, self.lora_a), self.lora_b)
-        if delta.dtype != out.dtype:
-            delta = delta.to(out.dtype)
-        return out + delta * self.scaling
+        # Astra-8 P2 #6: compute LoRA inner product & scaling in FP32 to prevent FP16 overflow before scaling.
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            delta = F.linear(F.linear(dx.float(), self.lora_a.float()), self.lora_b.float()) * float(self.scaling)
+        return out + delta.to(out.dtype)
 
     @torch.no_grad()
     def merge_to_linear(self) -> nn.Linear:
@@ -206,6 +220,37 @@ class CausalSelfAttention(nn.Module):
 
         self.q_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps) if cfg.qk_norm else None
         self.k_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps) if cfg.qk_norm else None
+        self._qkv_packed: nn.Linear | None = None
+        self._qkv_dims = (
+            self.num_heads * self.head_dim,
+            self.num_kv_heads * self.head_dim,
+            self.num_kv_heads * self.head_dim,
+        )
+
+    @torch.no_grad()
+    def pack_inference_projections(self) -> bool:
+        """Fuse Q/K/V projections into one contiguous linear GEMM for inference (Astra-7 Row #7)."""
+        if self._qkv_packed is not None:
+            return False
+        if not (isinstance(self.q_proj, nn.Linear) and isinstance(self.k_proj, nn.Linear) and isinstance(self.v_proj, nn.Linear)):
+            return False
+        has_bias = (self.q_proj.bias is not None) or (self.k_proj.bias is not None) or (self.v_proj.bias is not None)
+        dev = self.q_proj.weight.device
+        dtype = self.q_proj.weight.dtype
+        packed = nn.Linear(self.cfg.hidden_size, sum(self._qkv_dims), bias=has_bias, device=dev, dtype=dtype)
+        packed.weight.copy_(torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0))
+        if has_bias and packed.bias is not None:
+            qb = self.q_proj.bias if self.q_proj.bias is not None else torch.zeros(self._qkv_dims[0], device=dev, dtype=dtype)
+            kb = self.k_proj.bias if self.k_proj.bias is not None else torch.zeros(self._qkv_dims[1], device=dev, dtype=dtype)
+            vb = self.v_proj.bias if self.v_proj.bias is not None else torch.zeros(self._qkv_dims[2], device=dev, dtype=dtype)
+            packed.bias.copy_(torch.cat([qb, kb, vb], dim=0))
+        packed.requires_grad_(False)
+        self._qkv_packed = packed
+        # Release redundant separate weight storage during inference.
+        self.q_proj = nn.Identity()
+        self.k_proj = nn.Identity()
+        self.v_proj = nn.Identity()
+        return True
 
     def _repeat_kv(self, x: torch.Tensor) -> torch.Tensor:
         if self.num_kv_groups == 1:
@@ -223,13 +268,20 @@ class CausalSelfAttention(nn.Module):
         rope: RotaryEmbedding,
         layer_cache: LayerKVCache | None = None,
         use_cache: bool = False,
+        sliding_window: int | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
         past_len = layer_cache.seq_len if (use_cache and layer_cache is not None) else 0
 
-        q = self.q_proj(x).view(bsz, seq_len, self.num_heads, self.head_dim)
-        k = self.k_proj(x).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
-        v = self.v_proj(x).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+        if self._qkv_packed is not None:
+            q_flat, k_flat, v_flat = self._qkv_packed(x).split(self._qkv_dims, dim=-1)
+            q = q_flat.view(bsz, seq_len, self.num_heads, self.head_dim)
+            k = k_flat.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+            v = v_flat.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+        else:
+            q = self.q_proj(x).view(bsz, seq_len, self.num_heads, self.head_dim)
+            k = self.k_proj(x).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+            v = self.v_proj(x).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
 
         if self.q_norm is not None:
             q = self.q_norm(q)
@@ -243,33 +295,46 @@ class CausalSelfAttention(nn.Module):
         cos, sin = rope.get_cos_sin(seq_len=seq_len, offset=past_len, dtype=q.dtype, device=q.device)
         q, k = apply_rotary_pos_emb(q, k, cos, sin, self.rotary_dim)
 
-        if use_cache and layer_cache is not None:
+        if use_cache and layer_cache is not None and sliding_window is not None and seq_len > 1:
+            # The first query in a continuation still needs its preceding W-1 keys.
+            # Save that span before update evicts keys needed by earlier queries.
+            keep = min(layer_cache.cached_len, sliding_window - 1)
+            if keep:
+                k_full = torch.cat((layer_cache.k[:, :, -keep:], k), dim=2)
+                v_full = torch.cat((layer_cache.v[:, :, -keep:], v), dim=2)
+            else:
+                k_full, v_full = k, v
+            layer_cache.update(k, v)
+        elif use_cache and layer_cache is not None:
             k_full, v_full = layer_cache.update(k, v)
         else:
             k_full, v_full = k, v
 
-        k_exp = self._repeat_kv(k_full)
-        v_exp = self._repeat_kv(v_full)
-        total_kv_len = k_exp.shape[2]
-
+        total_kv_len = k_full.shape[2]
+        use_gqa = self.num_kv_groups > 1
         dropout_p = self.cfg.dropout if self.training else 0.0
 
         if seq_len == 1:
-            # Single query attends causally to all past + current KV positions.
+            if sliding_window is not None:
+                k_full, v_full = k_full[:, :, -sliding_window:], v_full[:, :, -sliding_window:]
+            # Single query attends causally to all past + current KV positions without expanding KV heads.
             attn_out = F.scaled_dot_product_attention(
-                q, k_exp, v_exp, attn_mask=None, dropout_p=dropout_p, is_causal=False
+                q, k_full, v_full, attn_mask=None, dropout_p=dropout_p, is_causal=False, enable_gqa=use_gqa
             )
-        elif past_len == 0:
+        elif past_len == 0 and (sliding_window is None or total_kv_len <= sliding_window):
             attn_out = F.scaled_dot_product_attention(
-                q, k_exp, v_exp, attn_mask=None, dropout_p=dropout_p, is_causal=True
+                q, k_full, v_full, attn_mask=None, dropout_p=dropout_p, is_causal=True, enable_gqa=use_gqa
             )
         else:
             # Multi-token continuation with non-empty past cache: explicit causal mask.
             q_pos = torch.arange(past_len, past_len + seq_len, device=x.device).unsqueeze(1)
-            k_pos = torch.arange(total_kv_len, device=x.device).unsqueeze(0)
+            end = past_len + seq_len
+            k_pos = torch.arange(end - total_kv_len, end, device=x.device).unsqueeze(0)
             allowed = k_pos <= q_pos  # bool mask: True = attend
+            if sliding_window is not None:
+                allowed &= (q_pos - k_pos < sliding_window)
             attn_out = F.scaled_dot_product_attention(
-                q, k_exp, v_exp, attn_mask=allowed, dropout_p=dropout_p, is_causal=False
+                q, k_full, v_full, attn_mask=allowed, dropout_p=dropout_p, is_causal=False, enable_gqa=use_gqa
             )
 
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.num_heads * self.head_dim)
@@ -281,19 +346,47 @@ class SwiGLUMLP(nn.Module):
 
     def __init__(self, cfg: TransformerBlockConfig) -> None:
         super().__init__()
+        self.intermediate_size = cfg.intermediate_size
         self.gate_proj: nn.Module = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=cfg.mlp_bias)
         self.up_proj: nn.Module = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=cfg.mlp_bias)
         self.down_proj: nn.Module = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=cfg.mlp_bias)
+        self._gate_up_packed: nn.Linear | None = None
+
+    @torch.no_grad()
+    def pack_inference_projections(self) -> bool:
+        """Fuse gate_proj + up_proj into one contiguous linear GEMM for inference (Astra-7 Row #7)."""
+        if self._gate_up_packed is not None:
+            return False
+        if not (isinstance(self.gate_proj, nn.Linear) and isinstance(self.up_proj, nn.Linear)):
+            return False
+        has_bias = (self.gate_proj.bias is not None) or (self.up_proj.bias is not None)
+        dev = self.gate_proj.weight.device
+        dtype = self.gate_proj.weight.dtype
+        packed = nn.Linear(self.gate_proj.in_features, 2 * self.intermediate_size, bias=has_bias, device=dev, dtype=dtype)
+        packed.weight.copy_(torch.cat([self.gate_proj.weight, self.up_proj.weight], dim=0))
+        if has_bias and packed.bias is not None:
+            gb = self.gate_proj.bias if self.gate_proj.bias is not None else torch.zeros(self.intermediate_size, device=dev, dtype=dtype)
+            ub = self.up_proj.bias if self.up_proj.bias is not None else torch.zeros(self.intermediate_size, device=dev, dtype=dtype)
+            packed.bias.copy_(torch.cat([gb, ub], dim=0))
+        packed.requires_grad_(False)
+        self._gate_up_packed = packed
+        self.gate_proj = nn.Identity()
+        self.up_proj = nn.Identity()
+        return True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._gate_up_packed is not None:
+            g, u = self._gate_up_packed(x).chunk(2, dim=-1)
+            return self.down_proj(F.silu(g) * u)
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
 class TransformerBlock(nn.Module):
     """Pre-RMSNorm causal Transformer decoder block."""
 
-    def __init__(self, cfg: TransformerBlockConfig) -> None:
+    def __init__(self, cfg: TransformerBlockConfig, sliding_window: int | None = None) -> None:
         super().__init__()
+        self.sliding_window = sliding_window
         self.input_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
         self.self_attn = CausalSelfAttention(cfg)
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
@@ -307,7 +400,8 @@ class TransformerBlock(nn.Module):
         use_cache: bool = False,
     ) -> torch.Tensor:
         h = x + self.self_attn(
-            self.input_layernorm(x), rope=rope, layer_cache=layer_cache, use_cache=use_cache
+            self.input_layernorm(x), rope=rope, layer_cache=layer_cache, use_cache=use_cache,
+            sliding_window=self.sliding_window,
         )
         return h + self.mlp(self.post_attention_layernorm(h))
 
@@ -318,7 +412,7 @@ class CausalTransformerStack(nn.Module):
     def __init__(self, cfg: TransformerBlockConfig, with_final_norm: bool = True) -> None:
         super().__init__()
         self.cfg = cfg
-        self.layers = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.num_layers)])
+        self.layers = nn.ModuleList([TransformerBlock(cfg, cfg.window_for_layer(i)) for i in range(cfg.num_layers)])
         self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps) if with_final_norm else nn.Identity()
         self.rope = RotaryEmbedding(
             rotary_dim=cfg.rotary_dim,
@@ -328,7 +422,17 @@ class CausalTransformerStack(nn.Module):
         self.gradient_checkpointing: bool = False
 
     def create_cache(self) -> StackKVCache:
-        return StackKVCache.empty(self.cfg.num_layers)
+        return StackKVCache.empty_from_config(self.cfg)
+
+    def pack_inference_projections(self) -> int:
+        """Pack QKV and gate/up projections across all blocks for inference (returns count packed)."""
+        packed = 0
+        for blk in self.layers:
+            if blk.self_attn.pack_inference_projections():
+                packed += 1
+            if blk.mlp.pack_inference_projections():
+                packed += 1
+        return packed
 
     def inject_lora(self, lora_cfg: LoRAConfig, freeze_base: bool = True) -> int:
         """Wrap configured target linear projections with LoRALinear. Returns count wrapped."""
@@ -396,12 +500,15 @@ class CausalTransformerStack(nn.Module):
         x: torch.Tensor,
         past_kv: StackKVCache | None = None,
         use_cache: bool = False,
-    ) -> tuple[torch.Tensor, StackKVCache | None]:
+        tap_layers: tuple[int, ...] = (),
+        return_taps: bool = False,
+    ) -> tuple:
         cache = past_kv
         if use_cache and cache is None:
             cache = self.create_cache()
 
         h = x
+        taps = {}
         for idx, layer in enumerate(self.layers):
             layer_cache = cache.layers[idx] if (use_cache and cache is not None) else None
             if self.gradient_checkpointing and self.training and not use_cache:
@@ -412,8 +519,13 @@ class CausalTransformerStack(nn.Module):
                 )
             else:
                 h = layer(h, rope=self.rope, layer_cache=layer_cache, use_cache=use_cache)
+            if return_taps and idx in tap_layers:
+                taps[idx] = h
 
         h = self.norm(h)
+        if return_taps and tap_layers:
+            taps[len(self.layers) - 1] = h
+            return h, (cache if use_cache else None), [taps[i] for i in tap_layers]
         return h, (cache if use_cache else None)
 
 
@@ -525,13 +637,195 @@ class ContextConverter(nn.Module):
         return out.reshape(*x.shape[:-1], self.prefix_len, self.out_dim)
 
 
-class TokenEmbeddingAdapter(nn.Module):
-    """Bridges raw token embeddings into the residual-stream norm/subspace of transplanted deep layers."""
+class MultiTapContextConverter(nn.Module):
+    """Multi-tap Context Converter U^(1): maps K encoder layer taps into R prefix vectors.
 
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+    Distributes `prefix_len = R` slots evenly across `num_taps = K` encoder taps (`R % K == 0`).
+    Each tap passes through its own `RMSNorm(in_dim)` + `Linear(in_dim, (R // K) * out_dim)` and
+    the resulting `(..., R // K, out_dim)` slices are concatenated along the prefix-slot axis.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        prefix_len: int,
+        num_taps: int,
+        eps: float = 1e-6,
+    ) -> None:
         super().__init__()
+        if num_taps < 1 or prefix_len < 1 or prefix_len % num_taps != 0:
+            raise ValueError(
+                f"MultiTapContextConverter requires prefix_len ({prefix_len}) "
+                f"divisible by num_taps ({num_taps}) >= 1"
+            )
+        self.in_dim = in_dim
+        self.out_dim = out_dim
+        self.prefix_len = prefix_len
+        self.num_taps = num_taps
+        self.slots_per_tap = prefix_len // num_taps
+        self.tap_norms = nn.ModuleList([RMSNorm(in_dim, eps=eps) for _ in range(num_taps)])
+        self.tap_projs = nn.ModuleList(
+            [nn.Linear(in_dim, self.slots_per_tap * out_dim, bias=True) for _ in range(num_taps)]
+        )
+
+    @torch.no_grad()
+    def init_manifold_preserving(self, slot_bias_std: float = 0.02) -> None:
+        """Initialize each tap as identity replication + small learned per-slot bias."""
+        for norm, proj in zip(self.tap_norms, self.tap_projs):
+            nn.init.ones_(norm.weight)
+            if self.in_dim == self.out_dim:
+                eye = torch.eye(self.in_dim, device=proj.weight.device, dtype=proj.weight.dtype)
+                proj.weight.copy_(eye.repeat(self.slots_per_tap, 1))
+                if proj.bias is not None:
+                    nn.init.normal_(proj.bias, mean=0.0, std=slot_bias_std)
+
+    def forward(self, taps: list[torch.Tensor] | tuple[torch.Tensor, ...]) -> torch.Tensor:
+        """Map K tensors of shape (..., in_dim) -> (..., prefix_len, out_dim)."""
+        if len(taps) != self.num_taps:
+            raise ValueError(f"Expected {self.num_taps} taps, got {len(taps)}")
+        slots = []
+        for tap, norm, proj in zip(taps, self.tap_norms, self.tap_projs):
+            out = proj(norm(tap))
+            slots.append(out.reshape(*tap.shape[:-1], self.slots_per_tap, self.out_dim))
+        return torch.cat(slots, dim=-2)
+
+
+class _MTPDraftHead(nn.Module):
+    """Residual RMSNorm + SwiGLU projection head: cat([base_norm(h), emb_norm(e)]) -> D."""
+
+    def __init__(
+        self,
+        base_dim: int,
+        emb_dim: int,
+        out_dim: int,
+        hidden_dim: int,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.base_norm = RMSNorm(base_dim, eps=eps)
+        self.emb_norm = RMSNorm(emb_dim, eps=eps)
+        self.base_proj: nn.Module = (
+            nn.Identity() if base_dim == out_dim else nn.Linear(base_dim, out_dim, bias=False)
+        )
+        in_dim = base_dim + emb_dim
+        self.gate_proj = nn.Linear(in_dim, hidden_dim, bias=False)
+        self.up_proj = nn.Linear(in_dim, hidden_dim, bias=False)
+        self.down_proj = nn.Linear(hidden_dim, out_dim, bias=False)
+        nn.init.zeros_(self.down_proj.weight)
+
+    def forward(self, base_h: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
+        fused = torch.cat([self.base_norm(base_h), self.emb_norm(emb)], dim=-1)
+        delta = self.down_proj(F.silu(self.gate_proj(fused)) * self.up_proj(fused))
+        return self.base_proj(base_h) + delta
+
+
+class RecGenMTPDrafter(nn.Module):
+    """Lightweight parallel MTP drafter for lossless in-block speculative decoding (KL = 0.0).
+
+    Produces K future hidden states in ONE parallel step so `lm_head` executes as ONE batched
+    M=K GEMM rather than K sequential M=1 reads:
+      1. `draft_from_h0(h0, tok0_emb)` -> (..., K_h0, dec_dim) predicting [s_1, ..., s_{K_h0}]
+         (for C=4, K_h0=2: predicts y_1, y_2; verifying [y_0, y_1_hat, y_2_hat] gives y_3 free).
+      2. `draft_from_boundary(z_top, overlap_emb)` -> (..., K_bnd, dec_dim) predicting
+         [s_0, ..., s_{K_bnd-1}] (for C=4, K_bnd=3: predicts y_0, y_1, y_2; a single parallel
+         local decoder pass verifies all 3 and yields y_3 for free).
+    """
+
+    def __init__(
+        self,
+        dec_dim: int,
+        top_dim: int,
+        chunk_size: int,
+        draft_steps: int,
+        hidden_dim: int | None = None,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        if draft_steps < 1 or draft_steps >= chunk_size:
+            raise ValueError(
+                f"draft_steps ({draft_steps}) must be in [1, chunk_size - 1={chunk_size - 1}]"
+            )
+        self.dec_dim = dec_dim
+        self.top_dim = top_dim
+        self.chunk_size = chunk_size
+        self.draft_steps = draft_steps
+        self.num_boundary_steps = min(draft_steps, chunk_size - 1)
+        self.num_h0_steps = min(draft_steps, max(0, chunk_size - 2))
+        self.hidden_dim = max(1, dec_dim // 2) if hidden_dim is None else int(hidden_dim)
+
+        self.start_emb = nn.Parameter(torch.zeros(dec_dim))
+        self.h0_heads = nn.ModuleList(
+            [
+                _MTPDraftHead(dec_dim, dec_dim, dec_dim, self.hidden_dim, eps=eps)
+                for _ in range(self.num_h0_steps)
+            ]
+        )
+        self.boundary_heads = nn.ModuleList(
+            [
+                _MTPDraftHead(top_dim, dec_dim, dec_dim, self.hidden_dim, eps=eps)
+                for _ in range(self.num_boundary_steps)
+            ]
+        )
+
+    def draft_from_h0(self, h0: torch.Tensor, tok0_emb: torch.Tensor) -> torch.Tensor:
+        """Predict K_h0 future hidden states [s_1, ..., s_{K_h0}] in parallel."""
+        if self.num_h0_steps == 0:
+            return h0.new_empty((*h0.shape[:-1], 0, self.dec_dim))
+        return torch.stack([head(h0, tok0_emb) for head in self.h0_heads], dim=-2)
+
+    def draft_from_boundary(
+        self,
+        z_top: torch.Tensor,
+        overlap_emb: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Predict K_boundary future hidden states [s_0, ..., s_{K_bnd-1}] in parallel."""
+        if overlap_emb is None:
+            overlap_emb = self.start_emb.to(dtype=z_top.dtype, device=z_top.device).expand(
+                *z_top.shape[:-1], self.dec_dim
+            )
+        return torch.stack([head(z_top, overlap_emb) for head in self.boundary_heads], dim=-2)
+
+
+class TokenEmbeddingAdapter(nn.Module):
+    """Bridges raw token embeddings into the residual-stream norm/subspace of transplanted deep layers.
+
+    Modes:
+      - ``"linear"``: ``proj(norm(x))``
+      - ``"swiglu_residual"``: ``proj(norm(x)) + down_proj(SiLU(gate_proj(u)) * up_proj(u))``
+        where ``u`` is unit-RMS-normalized ``x`` (invariant to boundary gain calibration on ``norm``),
+        hidden width is ``hidden_dim`` (default ``max(1, dim // 2)``), and ``down_proj`` is
+        zero-initialized so step-0 behavior nests the calibrated linear baseline exactly.
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        eps: float = 1e-6,
+        adapter_type: Literal["linear", "swiglu_residual"] = "linear",
+        hidden_dim: int | None = None,
+    ) -> None:
+        super().__init__()
+        if adapter_type not in ("linear", "swiglu_residual"):
+            raise ValueError(f"Unsupported adapter_type: {adapter_type!r}")
+        self.dim = dim
+        self.eps = eps
+        self.adapter_type = adapter_type
         self.norm = RMSNorm(dim, eps=eps)
         self.proj = nn.Linear(dim, dim, bias=True)
+        if adapter_type == "swiglu_residual":
+            h = max(1, dim // 2) if hidden_dim is None else int(hidden_dim)
+            if h <= 0:
+                raise ValueError(f"hidden_dim must be positive, got {h}")
+            self.hidden_dim: int | None = h
+            self.gate_proj: nn.Linear | None = nn.Linear(dim, h, bias=False)
+            self.up_proj: nn.Linear | None = nn.Linear(dim, h, bias=False)
+            self.down_proj: nn.Linear | None = nn.Linear(h, dim, bias=False)
+        else:
+            self.hidden_dim = None
+            self.gate_proj = None
+            self.up_proj = None
+            self.down_proj = None
         self.init_identity()
 
     @torch.no_grad()
@@ -539,6 +833,19 @@ class TokenEmbeddingAdapter(nn.Module):
         nn.init.ones_(self.norm.weight)
         nn.init.eye_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
+        if self.down_proj is not None:
+            nn.init.zeros_(self.down_proj.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.proj(self.norm(x))
+        if self.adapter_type == "linear":
+            return self.proj(self.norm(x))
+        assert self.gate_proj is not None and self.up_proj is not None and self.down_proj is not None
+        orig_dtype = x.dtype
+        x_f32 = x.float()
+        inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.norm.eps)
+        x_unit = x_f32 * inv_rms
+        normed = (x_unit * self.norm.weight.float()).to(orig_dtype)
+        u = x_unit.to(orig_dtype)
+        base = self.proj(normed)
+        residual = self.down_proj(F.silu(self.gate_proj(u)) * self.up_proj(u))
+        return base + residual

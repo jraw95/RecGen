@@ -37,25 +37,40 @@ def arguments():
                    else ROOT / "data/corpus_qwen3_8m_512")
     p.add_argument("--model-dir", type=Path, default=Path("models/Qwen3-0.6B"))
     p.add_argument("--output-dir", type=Path, default=ROOT / "runs/qwen3_06b")
-    p.add_argument("--wiki-valid", type=Path, default=Path.home() / "models/bench/wikitext2/wikitext-2-raw/wiki.valid.raw")
+    p.add_argument("--wiki-valid", type=Path, default=Path("data/wikitext-2-raw/wiki.valid.raw"))
     p.add_argument("--c4-valid", type=Path)
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     p.add_argument("--adapt-mode", choices=["full", "lora"], default="full")
     p.add_argument("--chunker-init", choices=["boundary_biased", "uniform"], default="boundary_biased")
+    p.add_argument("--token-adapter-type", choices=["linear", "swiglu_residual"], default="linear")
+    p.add_argument("--token-adapter-hidden-dim", type=int, default=0)
+    p.add_argument("--decoder-overlap-tokens", type=int, default=0)
+    p.add_argument("--early-token-layers", type=int, default=0)
     p.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=False)
-    for name, value in [("batch-size", 8), ("loss-tile-size", 64), ("num-local-dec-layers", 4),
-                        ("lora-rank", 32), ("seed", 42), ("total-steps", 0)]:
+    p.add_argument("--compile-t1", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--shared-head", action=argparse.BooleanOptionalAction, default=True)
+    for name, value in [("batch-size", 8), ("loss-tile-size", 256), ("num-local-dec-layers", 4),
+                        ("lora-rank", 32), ("seed", 42), ("total-steps", 0),
+                        ("onpolicy-prompt-len", 128), ("onpolicy-gen-len", 32),
+                        ("onpolicy-every", 2), ("onpolicy-warmup-steps", 50)]:
         p.add_argument("--" + name, type=int, default=value)
     for name, value in [("lr-bridges", 3e-4), ("lr-lora", 1e-4), ("lr-pretrained", 3e-5),
                         ("warmup-frac", .05), ("max-minutes", 55.), ("eval-every-minutes", 8.),
-                        ("ckpt-every-minutes", 20.)]:
+                        ("ckpt-every-minutes", 20.), ("onpolicy-frac", 0.0)]:
         p.add_argument("--" + name, type=float, default=value)
     for name in ("pilot-bench", "resume", "dry-run-unit"):
         p.add_argument("--" + name, action="store_true")
     a = p.parse_args()
     if min(a.batch_size, a.loss_tile_size, a.max_minutes, a.eval_every_minutes,
-           a.ckpt_every_minutes, a.num_local_dec_layers, a.lora_rank) <= 0 or a.total_steps < 0:
-        p.error("batch sizes, layers, rank and durations must be positive")
+           a.ckpt_every_minutes, a.num_local_dec_layers, a.lora_rank,
+           a.onpolicy_prompt_len, a.onpolicy_gen_len, a.onpolicy_every) <= 0 or a.total_steps < 0:
+        p.error("batch sizes, layers, rank, onpolicy lengths and durations must be positive")
+    if not (0.0 <= a.onpolicy_frac < 1.0):
+        p.error("--onpolicy-frac must be in [0, 1)")
+    if a.onpolicy_prompt_len % 4 != 0 or a.onpolicy_gen_len % 4 != 0:
+        p.error("--onpolicy-prompt-len and --onpolicy-gen-len must be multiples of 4")
+    if a.token_adapter_hidden_dim < 0 or a.decoder_overlap_tokens < 0 or a.early_token_layers < 0:
+        p.error("--token-adapter-hidden-dim, --decoder-overlap-tokens, and --early-token-layers must be >= 0")
     return a
 
 
@@ -96,6 +111,10 @@ def convert(teacher, a):
     spec = ConversionSpec(chunk_sizes=(4,), converter_prefix_lengths=(2,), encoder_layers=(coarse,),
                           decoder_layers=(a.num_local_dec_layers,), grounded_l1_recgen=True,
                           boundary_biased_chunker=a.chunker_init == "boundary_biased",
+                          token_adapter_type=a.token_adapter_type,
+                          token_adapter_hidden_dim=(a.token_adapter_hidden_dim or None),
+                          decoder_overlap_tokens=a.decoder_overlap_tokens,
+                          early_token_layers=a.early_token_layers,
                           recursive_loss_weight=0., freeze_coarse_backbone=lora,
                           lora=LoRAConfig(enabled=lora, rank=a.lora_rank if lora else 0, alpha=64.,
                                           target_modules=("q_proj", "k_proj", "v_proj", "o_proj",
@@ -120,7 +139,7 @@ def optimizer(m, a):
             continue
         if name.endswith((".lora_a", ".lora_b")):
             group = "lora"
-        elif name.startswith(("encoders.0.layers.", "decoders.", "final_norm.")):
+        elif name.startswith(("encoders.0.layers.", "decoders.", "early_token_decoder.", "final_norm.")):
             group = "pretrained"
         else:
             group = "bridges"
@@ -181,26 +200,142 @@ def student(m, x):
     return m.final_norm(m._decode_token_level_teacher_forced(cond, x)), top
 
 
-def update(m, t, opt, x, layer, tile):
+def verify_shared_head(m, t, requested):
+    if not requested:
+        return False
+    if m.lm_head.weight.requires_grad:
+        return False
+    if m.lm_head.weight.shape != t.lm_head.weight.shape or m.lm_head.weight.dtype != t.lm_head.weight.dtype:
+        return False
+    return bool(torch.equal(m.lm_head.weight, t.lm_head.weight))
+
+
+@torch.no_grad()
+def generate_onpolicy_rollouts(m, prompts, gen_len, eos_id, temperature=None):
+    """Generate student continuations of length `gen_len` with strict post-EOS masking.
+
+    If `temperature` is None, splits the batch 50/50 between greedy (0.0) and T=1.0.
+    If `temperature` is a float (e.g. alternating 0.0 / 1.0 across rollout steps),
+    runs a single batched decode for 2x lower launch overhead.
+
+    Returns:
+        full_seq: (B_roll, P + gen_len) int64
+        cont_mask: (B_roll, gen_len) bool — True for continuation targets up to and including first EOS,
+                   False for post-EOS padding tokens.
+    """
+    prev_training = m.training
+    m.eval()
+    try:
+        bsz, p_len = prompts.shape
+        parts = []
+        if temperature is not None:
+            seq, _ = m.generate(
+                prompts,
+                max_new_tokens=gen_len,
+                mode="recgen",
+                temperature=float(temperature),
+                eos_token_id=eos_id,
+            )
+            parts.append(seq)
+        else:
+            half = bsz // 2
+            if half > 0:
+                g_seq, _ = m.generate(
+                    prompts[:half],
+                    max_new_tokens=gen_len,
+                    mode="recgen",
+                    temperature=0.0,
+                    eos_token_id=eos_id,
+                )
+                parts.append(g_seq)
+            if bsz - half > 0:
+                s_seq, _ = m.generate(
+                    prompts[half:],
+                    max_new_tokens=gen_len,
+                    mode="recgen",
+                    temperature=1.0,
+                    eos_token_id=eos_id,
+                )
+                parts.append(s_seq)
+    finally:
+        m.train(prev_training)
+
+    target_len = p_len + gen_len
+    padded = []
+    pad_tok = eos_id if eos_id is not None else 0
+    for part in parts:
+        if part.shape[1] < target_len:
+            pad = torch.full((part.shape[0], target_len - part.shape[1]), pad_tok, dtype=part.dtype, device=part.device)
+            part = torch.cat([part, pad], dim=1)
+        padded.append(part[:, :target_len])
+    full_seq = torch.cat(padded, dim=0)
+    cont = full_seq[:, p_len:]
+
+    if eos_id is not None:
+        is_eos = cont == eos_id
+        # Positions strictly after the first EOS are masked out; the first EOS itself stays valid!
+        prior_eos = torch.cumsum(is_eos.int(), dim=1) - is_eos.int()
+        cont_mask = prior_eos == 0
+    else:
+        cont_mask = torch.ones_like(cont, dtype=torch.bool)
+
+    return full_seq, cont_mask
+
+
+def update(m, t, opt, x, layer, tile, shared_head=False, compile_t1=True,
+           onpolicy_batch=None, onpolicy_weight=0.0):
     opt.zero_grad(set_to_none=True)
+    gold_scale = 1.0 - onpolicy_weight if (onpolicy_batch is not None and onpolicy_weight > 0.0) else 1.0
     with autocast(x):
         target, boundary = targets(t, x, layer)
         hidden, top = student(m, x)
         assert boundary.shape == top.shape
         s, th = hidden[:, 1:].flatten(0, 1), target[:, :-1].flatten(0, 1)
-        dense, ce, kl = tiled_linear_dense_ce_kd(s, m.lm_head.weight, x[:, 1:].reshape(-1),
-                        teacher_hiddens=th, teacher_lm_head_weight=t.lm_head.weight,
-                        kl_weight=1., tile_size=tile)
+        dense, ce, kl = tiled_linear_dense_ce_kd(
+            s, m.lm_head.weight, x[:, 1:].reshape(-1),
+            teacher_hiddens=th, teacher_lm_head_weight=t.lm_head.weight,
+            kl_weight=1., tile_size=tile, shared_head=shared_head, compile_t1=compile_t1,
+        )
         hid = cosine_distance_loss(s, th)
         bnd = compute_boundary_matching_loss(top, boundary)
-        loss = dense + .1 * hid + .25 * bnd
-    loss.backward()
+        gold_loss = dense + .1 * hid + .25 * bnd
+    (gold_loss * gold_scale).backward()
+
+    onpolicy_kl = torch.zeros((), device=x.device, dtype=torch.float32)
+    onpolicy_tokens = 0
+    if onpolicy_batch is not None and onpolicy_weight > 0.0:
+        roll_seq, cont_mask, p_len = onpolicy_batch
+        onpolicy_tokens = int(cont_mask.sum().item())
+        if onpolicy_tokens > 0:
+            with autocast(roll_seq):
+                with torch.no_grad():
+                    t_roll = t.model(input_ids=roll_seq, use_cache=False).last_hidden_state
+                h_roll, _ = student(m, roll_seq)
+                # Alignment: student hidden[:, k] predicts roll_seq[:, k]; teacher t_roll[:, k-1] predicts roll_seq[:, k].
+                s_on = h_roll[:, p_len:][cont_mask]
+                th_on = t_roll[:, p_len - 1 : -1][cont_mask]
+                tgt_on = roll_seq[:, p_len:][cont_mask]
+                on_comb, _, on_kl_det = tiled_linear_dense_ce_kd(
+                    s_on, m.lm_head.weight, tgt_on,
+                    teacher_hiddens=th_on, teacher_lm_head_weight=t.lm_head.weight,
+                    ce_weight=0.0, kl_weight=1.0, temperature=1.0,
+                    tile_size=tile, shared_head=shared_head, compile_t1=compile_t1,
+                )
+                onpolicy_kl = on_kl_det
+            (on_comb * onpolicy_weight).backward()
+            del t_roll, h_roll, s_on, th_on, on_comb
+
+    total_reported = gold_loss.detach() * gold_scale + onpolicy_kl * (onpolicy_weight if onpolicy_tokens > 0 else 0.0)
     norm = torch.nn.utils.clip_grad_norm_(m.parameters(), 1.)
-    values = torch.stack((loss.detach(), ce, kl, hid.detach(), bnd.detach(), norm)).tolist()
+    values = torch.stack((total_reported, ce, kl, hid.detach(), bnd.detach(), onpolicy_kl, norm)).tolist()
     valid = all(map(math.isfinite, values))
     if valid:
         opt.step()
-    return dict(zip(("loss", "ce", "kl", "hid", "boundary", "grad_norm"), values), skipped=not valid)
+    return dict(
+        zip(("loss", "ce", "kl", "hid", "boundary", "onpolicy_kl", "grad_norm"), values),
+        onpolicy_tokens=onpolicy_tokens,
+        skipped=not valid,
+    )
 
 
 def atomic_save(obj, path):
@@ -250,6 +385,12 @@ def validation(a, tok, train_path):
         datasets["c4"] = rows(path)[:64]
     else:
         print("C4 validation absent; selecting best weights by WikiText validation NLL.")
+    for split_name, fname in (("chat", "eval_chat_val.int32"), ("code", "eval_code_val.int32"), ("math", "eval_math_val.int32")):
+        sp = a.corpus_dir / fname
+        if sp.exists():
+            if sp.samefile(train_path) or sp.samefile(a.wiki_valid):
+                raise ValueError(f"{split_name} validation aliases another split")
+            datasets[split_name] = rows(sp)[:64]
     held_out = set()
     for name, split in datasets.items():
         digests = {hashlib.sha256(row).digest() for row in split}
@@ -292,7 +433,7 @@ def evaluate_windows(m, tok, datasets, a, step, device):
             stats.update({f"val_{name}_off{i}_ppl": v for i, v in enumerate(nll.exp().tolist())})
         for prompt in PROMPTS:
             x = tok(prompt, return_tensors="pt").input_ids.to(device)
-            ids, _ = m.generate(x, 96, mode="recgen", temperature=0.)
+            ids, _ = m.generate(x, 96, mode="recgen", temperature=0., eos_token_id=tok.eos_token_id)
             sample = tok.decode(ids[0, x.shape[1]:], skip_special_tokens=True)
             append(a.output_dir / "samples.jsonl", dict(step=step, prompt=prompt, continuation=sample))
             print(prompt, repr(sample[:100]), flush=True)
@@ -301,13 +442,19 @@ def evaluate_windows(m, tok, datasets, a, step, device):
 
 def pilot(m, teacher, layer, stream, a, guard, device, deadline):
     records = []
-    for batch in (8, 16):
-        for ckpt in (False, True):
+    shared_head = verify_shared_head(m, teacher, a.shared_head)
+    grid_batches = (8, 16)
+    grid_ckpts = (False, True)
+    grid_tiles = (128, 256, 512, 64)
+    planned = len(grid_batches) * len(grid_ckpts) * len(grid_tiles)
+    for batch in grid_batches:
+        for ckpt in grid_ckpts:
             m.set_gradient_checkpointing(ckpt)
-            for tile in (64, 128, 32):
+            for tile in grid_tiles:
                 if time.monotonic() >= deadline:
                     break
-                record = dict(batch_size=batch, grad_ckpt=ckpt, loss_tile_size=tile)
+                record = dict(batch_size=batch, grad_ckpt=ckpt, loss_tile_size=tile,
+                              shared_head=shared_head, compile_t1=a.compile_t1)
                 opt = None
                 try:
                     opt = optimizer(m, a)
@@ -315,7 +462,8 @@ def pilot(m, teacher, layer, stream, a, guard, device, deadline):
                     torch.cuda.reset_peak_memory_stats()
                     base = MemoryWatchdog.read_gpu_memory_gib(device)
                     warm_start = time.monotonic()
-                    warm = update(m, teacher, opt, stream.batch(batch, device), layer, tile)
+                    warm = update(m, teacher, opt, stream.batch(batch, device), layer, tile,
+                                  shared_head=shared_head, compile_t1=a.compile_t1)
                     if warm["skipped"]:
                         record.update(safe=False, error="nonfinite warmup")
                         records.append(record)
@@ -330,9 +478,10 @@ def pilot(m, teacher, layer, stream, a, guard, device, deadline):
                     start = time.perf_counter()
                     timed_steps = 0
                     skipped = False
-                    trial_budget = (deadline - time.monotonic()) / max(1, 12 - len(records))
+                    trial_budget = (deadline - time.monotonic()) / max(1, planned - len(records))
                     for _ in range(5):
-                        result = update(m, teacher, opt, stream.batch(batch, device), layer, tile)
+                        result = update(m, teacher, opt, stream.batch(batch, device), layer, tile,
+                                        shared_head=shared_head, compile_t1=a.compile_t1)
                         torch.cuda.synchronize()
                         timed_steps += 1
                         skipped |= result["skipped"]
@@ -361,7 +510,7 @@ def pilot(m, teacher, layer, stream, a, guard, device, deadline):
                 if record.get("error"):
                     break
     best = max((r for r in records if r["safe"]), key=lambda r: r["tok_per_sec"], default=None)
-    summary = dict(results=records, recommended=best, measured=len(records), planned=12)
+    summary = dict(results=records, recommended=best, measured=len(records), planned=planned)
     (a.output_dir / "pilot_bench.json").write_text(json.dumps(summary, indent=2))
     print("Recommended:", json.dumps(best), flush=True)
 
@@ -375,8 +524,11 @@ def train(m, t, layer, stream, a, guard, device, tok, datasets, start):
     stat = (a.corpus_dir / "input_ids.int32").stat()
     identity = (str(a.corpus_dir.resolve()), stat.st_size, stat.st_mtime_ns, a.seed,
                 str(a.model_dir.resolve()), layer, a.adapt_mode, a.lora_rank, a.batch_size,
+                a.token_adapter_type, a.token_adapter_hidden_dim,
+                a.decoder_overlap_tokens, a.early_token_layers, a.onpolicy_frac,
                 tuple((name, hashlib.sha256(data).hexdigest()) for name, data in datasets.items()),
                 str(a.wiki_valid.resolve()), tuple(datasets), str(a.c4_valid))
+    planned_warm = None
     if a.resume:
         state = torch.load(latest, map_location="cpu", mmap=True, weights_only=True)
         if state["identity"] != identity:
@@ -390,9 +542,31 @@ def train(m, t, layer, stream, a, guard, device, tok, datasets, start):
             torch.cuda.set_rng_state(state["device_rng_state"], device=device)
         step, tokens, best = state["step"], state["tokens_seen"], state["best"]
         total = total or state["total_steps"]
+        planned_warm = state.get("planned_warm")
         del state
     elif latest.exists() or (a.output_dir / "metrics.jsonl").exists():
         raise FileExistsError("Use --resume or select a fresh --output-dir")
+
+    shared_head = verify_shared_head(m, t, a.shared_head)
+    print(f"Training config: token_adapter={a.token_adapter_type}, overlap_w={a.decoder_overlap_tokens}, "
+          f"early_tok_layers={a.early_token_layers}, shared_head={shared_head}, "
+          f"compile_t1={a.compile_t1}, tile={a.loss_tile_size}, onpolicy_frac={a.onpolicy_frac}", flush=True)
+
+    # Number of rollout prompts per on-policy step to match target fraction of supervised positions.
+    onpolicy_roll_bsz = 0
+    prompt_stream = None
+    onpolicy_call_idx = 0
+    if a.onpolicy_frac > 0.0:
+        gold_per_cycle = a.batch_size * 511 * a.onpolicy_every
+        target_on_toks = gold_per_cycle * (a.onpolicy_frac / (1.0 - a.onpolicy_frac))
+        onpolicy_roll_bsz = max(2, int(round(target_on_toks / float(a.onpolicy_gen_len))))
+        if onpolicy_roll_bsz % 2 != 0:
+            onpolicy_roll_bsz += 1
+        prompt_stream = Stream(a.corpus_dir / "input_ids.int32", a.seed + 777)
+        print(f"On-policy schedule: every={a.onpolicy_every} steps, roll_bsz={onpolicy_roll_bsz} "
+              f"(alternating greedy / T=1 single-batch), "
+              f"prompt_len={a.onpolicy_prompt_len}, gen_len={a.onpolicy_gen_len}, "
+              f"warmup_steps={a.onpolicy_warmup_steps}", flush=True)
 
     m.config.save_json(a.output_dir / "recgen_config.json")
 
@@ -401,7 +575,7 @@ def train(m, t, layer, stream, a, guard, device, tok, datasets, start):
         atomic_save(dict(model=m.state_dict(), optimizer=opt.state_dict(), step=step,
                          epoch=stream.epoch, cursor=stream.cursor, tokens_seen=tokens,
                          rng_state=torch.get_rng_state(), device_rng_state=torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
-                         identity=identity, best=best, total_steps=total), latest)
+                         identity=identity, best=best, total_steps=total, planned_warm=planned_warm), latest)
 
     deadline = start + 60 * a.max_minutes
     next_eval = start + 60 * a.eval_every_minutes
@@ -409,6 +583,8 @@ def train(m, t, layer, stream, a, guard, device, tok, datasets, start):
     val = {"val_wt2_ppl": None, "val_c4_ppl": None}
     last_eval = None
     record = {}
+    if a.total_steps and planned_warm is None:
+        planned_warm = max(20, math.ceil(a.warmup_frac * a.total_steps))
 
     def assess():
         nonlocal best, last_eval
@@ -424,20 +600,47 @@ def train(m, t, layer, stream, a, guard, device, tok, datasets, start):
     while time.monotonic() < deadline and (not a.total_steps or step < a.total_steps):
         guard.check(device=device)
         tick = time.monotonic()
-        warm = max(20, math.ceil(a.warmup_frac * total))
-        progress = min(1., max(0., (step + 1 - warm) / max(1, total - warm)))
+        warm = planned_warm if planned_warm is not None else max(20, math.ceil(a.warmup_frac * max(total, 400)))
+        progress = min(1., max(0., (step + 1 - warm) / max(1, max(total, warm + 1) - warm)))
         factor = (step + 1) / warm if step < warm else .55 + .45 * math.cos(math.pi * progress)
         for group in opt.param_groups:
             group["lr"] = group["peak"] * factor
         x = stream.batch(a.batch_size, device)
-        metrics = update(m, t, opt, x, layer, a.loss_tile_size)
+
+        onpolicy_batch = None
+        onpolicy_w = 0.0
+        if (
+            onpolicy_roll_bsz > 0
+            and prompt_stream is not None
+            and step >= a.onpolicy_warmup_steps
+            and ((step - a.onpolicy_warmup_steps) % a.onpolicy_every == 0)
+        ):
+            # Sample fresh prompts from a decoupled stream; alternate greedy (0.0) and T=1.0 across rollout calls.
+            roll_rows = prompt_stream.batch(onpolicy_roll_bsz, device)
+            prompts = roll_rows[:, :a.onpolicy_prompt_len]
+            roll_temp = 0.0 if (onpolicy_call_idx % 2 == 0) else 1.0
+            onpolicy_call_idx += 1
+            with autocast(prompts):
+                roll_seq, cont_mask = generate_onpolicy_rollouts(
+                    m, prompts, gen_len=a.onpolicy_gen_len, eos_id=tok.eos_token_id, temperature=roll_temp
+                )
+            onpolicy_batch = (roll_seq, cont_mask, a.onpolicy_prompt_len)
+            onpolicy_w = min(0.5, a.onpolicy_frac * a.onpolicy_every)
+
+        metrics = update(
+            m, t, opt, x, layer, a.loss_tile_size,
+            shared_head=shared_head, compile_t1=a.compile_t1,
+            onpolicy_batch=onpolicy_batch, onpolicy_weight=onpolicy_w,
+        )
         if device.type == "cuda":
             torch.cuda.synchronize()
         duration = time.monotonic() - tick
         step += 1
         tokens += x.numel()
-        if not a.total_steps and (step <= 5 or not total):
-            total = step + max(0, int(.95 * (deadline - time.monotonic()) / duration))
+        if not a.total_steps and (step == 3 or not total):
+            total = step + max(0, int(.95 * (deadline - time.monotonic()) / max(duration, 1e-4)))
+            if planned_warm is None and step >= 3:
+                planned_warm = max(20, math.ceil(a.warmup_frac * total))
         now = time.monotonic()
         if now >= next_eval or step == a.total_steps or now >= deadline:
             assess()

@@ -22,6 +22,7 @@ from recgen.eval_harness import (
     evaluate_paired_perplexity,
     recgen_fork_test,
 )
+from recgen.layers import MultiTapContextConverter, RecGenMTPDrafter
 from recgen.model import (
     RecGenGenerationState,
     RecGenModel,
@@ -48,10 +49,12 @@ __all__ = [
     "LoRAConfig",
     "MemoryWatchdog",
     "MoEFreezePolicy",
+    "MultiTapContextConverter",
     "RecGenConfig",
     "RecGenDistillationTrainer",
     "RecGenGenerationState",
     "RecGenKVCache",
+    "RecGenMTPDrafter",
     "RecGenModel",
     "RecGenOutput",
     "StackKVCache",

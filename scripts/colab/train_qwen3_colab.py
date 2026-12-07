@@ -1,0 +1,1926 @@
+#!/usr/bin/env python3
+"""Colab-ready grounded L=1 Qwen3 (0.6B / 1.7B) RecGen distillation trainer & corpus builder.
+
+Features:
+  1. Self-contained streaming multi-domain corpus builder (web / Qwen3 ChatML / code / clean math)
+     with strict 512-token sub-window SHA-256 disjointness against held-out validation/test sets.
+  2. Flexible grounded L=1 RecGen distillation with per-group LRs, staged backbone unfreezing +
+     linear ramp + cosine decay to 10%, gradient accumulation, Stage 2 long-context switching,
+     stronger alternating greedy/sampled on-policy loop-killer rollouts, and forward-compatible
+     ConversionSpec inspection (encoder taps, sliding window, MTP).
+  3. Fast Colab export: strips frozen embeddings/lm_head (`best_nonembed_bf16.pt`), merges LoRA
+     non-destructively on export, and supports warm-starting via `--init-from-ckpt`.
+  4. Fast CPU `--dry-run-toy` smoke mode requiring zero external weights or network access.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from contextlib import nullcontext
+from dataclasses import fields as dataclass_fields, replace
+import gc
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import sys
+import tempfile
+import time
+from typing import Any, Iterator
+from urllib.error import HTTPError
+from urllib.request import urlopen
+
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from recgen.config import LoRAConfig, RecGenConfig
+from recgen.convert import ConversionSpec, convert_from_hf_causal_lm
+from recgen.distill import compute_boundary_matching_loss
+from recgen.layers import LoRALinear, RMSNorm
+from recgen.model import RecGenModel, cosine_distance_loss
+from recgen.tiled_loss import tiled_linear_dense_ce_kd
+
+STRIPPED_EMBED_KEYS = frozenset({"enc_embed.weight", "dec_embed.weight", "lm_head.weight"})
+CLEAN_MATH_TYPES = frozenset({"GSM_AnsAug", "MATH_AnsAug"})
+
+PROMPTS = (
+    "The capital of France is",
+    "I have 12 apples and give away 5. I have",
+    "The old lighthouse keeper opened the letter and",
+)
+
+HF_DIRECT_JSON_URLS = {
+    "alpaca_cleaned": "https://huggingface.co/datasets/yahma/alpaca-cleaned/resolve/main/alpaca_data_cleaned.json",
+    "evol_code": "https://huggingface.co/datasets/nickrosh/Evol-Instruct-Code-80k-v1/resolve/main/EvolInstruct-Code-80k.json",
+    "code_alpaca": "https://huggingface.co/datasets/sahil2801/CodeAlpaca-20k/resolve/main/code_alpaca_20k.json",
+    "metamath": "https://huggingface.co/datasets/meta-math/MetaMathQA/resolve/main/MetaMathQA-395K.json",
+}
+
+
+def parse_int_list(spec: str) -> tuple[int, ...]:
+    s = spec.strip()
+    if not s:
+        return ()
+    return tuple(int(tok.strip()) for tok in s.split(",") if tok.strip())
+
+
+def format_qwen3_chat(user_text: str, assistant_text: str, with_system: bool = False) -> str:
+    """Exact Qwen3 no-think ChatML formatting."""
+    parts: list[str] = []
+    if with_system:
+        parts.append("<|im_start|>system\nYou are a helpful, concise assistant.<|im_end|>\n")
+    parts.append(f"<|im_start|>user\n{user_text}<|im_end|>\n")
+    parts.append(f"<|im_start|>assistant\n<think>\n\n</think>\n\n{assistant_text}<|im_end|>")
+    return "".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# CLI Arguments
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__)
+
+    # Model & output
+    p.add_argument("--model-id", type=str, default="Qwen/Qwen3-0.6B")
+    p.add_argument("--output-dir", type=Path, default=ROOT / "runs/colab_qwen3")
+    p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--init-from-ckpt", type=Path, default=None,
+                   help="Warm-start student weights from a previous non-embed or full .pt checkpoint.")
+    p.add_argument("--recalibrate", action="store_true",
+                   help="Run boundary gain calibration even when --init-from-ckpt is set.")
+    p.add_argument("--save-full-weights", action="store_true",
+                   help="Also save full BF16 weights (including embeddings/lm_head) alongside stripped non-embed weights.")
+
+    # Corpus builder & inputs
+    p.add_argument("--build-corpus-dir", type=Path, default=None,
+                   help="Directory to build/cache train_{corpus_row_len}.int32 on the fly.")
+    p.add_argument("--local-corpus-file", type=Path, default=None,
+                   help="Existing .int32 memmap file of 512- or 2048-token rows for offline/unit runs.")
+    p.add_argument("--target-tokens", type=int, default=25_000_000)
+    p.add_argument("--corpus-row-len", type=int, default=2048)
+    p.add_argument("--mix-web", type=float, default=0.65)
+    p.add_argument("--mix-chat", type=float, default=0.15)
+    p.add_argument("--mix-code", type=float, default=0.10)
+    p.add_argument("--mix-math", type=float, default=0.10)
+    p.add_argument("--include-wikitext2-train", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--wiki-train", type=Path, default=None,
+                   help="Optional local wiki.train.raw path to mix into web domain.")
+
+    # Held-out validation / disjointness files
+    p.add_argument("--wiki-valid", type=Path, default=None)
+    p.add_argument("--wiki-test", type=Path, default=None)
+    p.add_argument("--c4-val", type=Path, default=None)
+    p.add_argument("--c4-test", type=Path, default=None)
+    p.add_argument("--eval-windows", type=int, default=64)
+    p.add_argument("--auto-download-wiki-val", action=argparse.BooleanOptionalAction, default=True,
+                   help="If --wiki-valid is omitted on online runs, download WikiText-2 validation split.")
+
+    # Architecture / ConversionSpec
+    p.add_argument("--num-local-dec-layers", type=int, default=8)
+    p.add_argument("--early-token-layers", type=int, default=0)
+    p.add_argument("--decoder-overlap-tokens", type=int, default=0)
+    p.add_argument("--converter-prefix-len", type=int, default=2)
+    p.add_argument("--token-adapter-type", choices=["linear", "swiglu_residual"], default="linear")
+    p.add_argument("--token-adapter-hidden-dim", type=int, default=0)
+    p.add_argument("--chunker-init", choices=["boundary_biased", "uniform"], default="boundary_biased")
+    p.add_argument("--adapt-mode", choices=["full", "lora"], default="full")
+    p.add_argument("--lora-rank", type=int, default=32)
+    p.add_argument("--lora-alpha", type=float, default=64.0)
+
+    # Forward-compatible ConversionSpec optional flags
+    p.add_argument("--encoder-tap-layers", type=str, default="",
+                   help="Comma-separated encoder layer indices to tap for multi-layer prefix conditioning.")
+    p.add_argument("--encoder-sliding-window", type=int, default=0,
+                   help="Encoder sliding window size in latent blocks (0=off).")
+    p.add_argument("--encoder-global-layers", type=str, default="",
+                   help="Comma-separated encoder layer indices kept as global attention.")
+    p.add_argument("--mtp-draft-steps", type=int, default=0,
+                   help="In-block multi-token prediction draft steps (0=off).")
+    p.add_argument("--mtp-loss-weight", type=float, default=0.25)
+
+    # Optimization & schedule
+    p.add_argument("--total-steps", type=int, default=2000)
+    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--grad-accum", type=int, default=1)
+    p.add_argument("--seq-len", type=int, default=512)
+    p.add_argument("--stage2-seq-len", type=int, default=0,
+                   help="Optional Stage 2 sequence length (e.g. 2048); 0 disables Stage 2 switch.")
+    p.add_argument("--stage2-start-frac", type=float, default=0.75)
+    p.add_argument("--lr-bridges", type=float, default=3e-4)
+    p.add_argument("--lr-decoder", type=float, default=1e-4)
+    p.add_argument("--lr-encoder", type=float, default=4e-5)
+    p.add_argument("--lr-lora", type=float, default=1e-4)
+    p.add_argument("--warmup-frac", type=float, default=0.03)
+    p.add_argument("--freeze-backbone-frac", type=float, default=0.03)
+    p.add_argument("--unfreeze-ramp-frac", type=float, default=0.02)
+    p.add_argument("--weight-decay", type=float, default=0.01)
+    p.add_argument("--max-grad-norm", type=float, default=1.0)
+    p.add_argument("--loss-tile-size", type=int, default=256)
+    p.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--compile-t1", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--shared-head", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--amp-dtype", choices=["auto", "bf16", "fp16"], default="auto",
+                   help="CUDA autocast dtype: 'auto' picks bf16 on SM80+/ROCm and fp16+GradScaler on Turing T4.")
+
+    # On-policy loop-killer rollouts
+    p.add_argument("--onpolicy-frac", type=float, default=0.0)
+    p.add_argument("--onpolicy-start-frac", type=float, default=0.50)
+    p.add_argument("--onpolicy-prompt-len", type=int, default=128)
+    p.add_argument("--onpolicy-gen-len", type=int, default=64)
+    p.add_argument("--onpolicy-every", type=int, default=2)
+
+    # Eval / checkpoint cadence
+    p.add_argument("--eval-every-steps", type=int, default=250)
+    p.add_argument("--max-minutes", type=float, default=0.0,
+                   help="Optional wall-clock limit in minutes (0 = run full --total-steps).")
+    p.add_argument("--log-samples", action=argparse.BooleanOptionalAction, default=True)
+
+    # Fast CPU unit smoke test
+    p.add_argument("--dry-run-toy", action="store_true",
+                   help="Build tiny random Qwen3Config teacher + synthetic corpus on CPU, run 4 steps "
+                        "including staged unfreezing + on-policy rollout + eval + stripped BF16 export.")
+
+    a = p.parse_args(argv)
+
+    if not a.dry_run_toy:
+        if a.total_steps <= 0:
+            p.error("--total-steps must be > 0")
+        if a.batch_size <= 0 or a.grad_accum <= 0 or a.loss_tile_size <= 0:
+            p.error("--batch-size, --grad-accum, and --loss-tile-size must be > 0")
+        if a.seq_len <= 0 or a.seq_len % 4 != 0:
+            p.error("--seq-len must be a positive multiple of 4")
+        if a.stage2_seq_len < 0 or (a.stage2_seq_len > 0 and a.stage2_seq_len % 4 != 0):
+            p.error("--stage2-seq-len must be 0 or a positive multiple of 4")
+        if a.corpus_row_len <= 0 or a.corpus_row_len % 4 != 0:
+            p.error("--corpus-row-len must be a positive multiple of 4")
+        if not (0.0 <= a.onpolicy_frac < 1.0):
+            p.error("--onpolicy-frac must be in [0, 1)")
+        if a.onpolicy_prompt_len <= 0 or a.onpolicy_prompt_len % 4 != 0:
+            p.error("--onpolicy-prompt-len must be a positive multiple of 4")
+        if a.onpolicy_gen_len <= 0 or a.onpolicy_gen_len % 4 != 0:
+            p.error("--onpolicy-gen-len must be a positive multiple of 4")
+        if a.onpolicy_every <= 0:
+            p.error("--onpolicy-every must be > 0")
+        if not (0.0 <= a.freeze_backbone_frac <= 1.0) or not (0.0 <= a.unfreeze_ramp_frac <= 1.0):
+            p.error("--freeze-backbone-frac and --unfreeze-ramp-frac must be in [0, 1]")
+        if a.encoder_sliding_window < 0 or a.mtp_draft_steps < 0:
+            p.error("--encoder-sliding-window and --mtp-draft-steps must be >= 0")
+
+    return a
+
+
+# ---------------------------------------------------------------------------
+# Corpus Builder (Self-Contained Streaming / Direct HTTP + Strict Disjointness)
+# ---------------------------------------------------------------------------
+
+
+def _stream_json_array_file(path: Path) -> Iterator[dict[str, Any]]:
+    decoder = json.JSONDecoder()
+    with path.open(encoding="utf-8") as stream:
+        data = stream.read(1024**2).lstrip()
+        if not data.startswith("["):
+            raise ValueError(f"Expected JSON array in {path}")
+        data = data[1:]
+        first = True
+        while True:
+            data = data.lstrip()
+            while not data:
+                chunk = stream.read(1024**2)
+                if not chunk:
+                    raise ValueError(f"Unterminated JSON array in {path}")
+                data = chunk.lstrip()
+            if data.startswith("]"):
+                return
+            if not first:
+                if not data.startswith(","):
+                    raise ValueError(f"Missing JSON delimiter in {path}")
+                data = data[1:].lstrip()
+            while True:
+                try:
+                    item, end = decoder.raw_decode(data)
+                    break
+                except json.JSONDecodeError:
+                    chunk = stream.read(1024**2)
+                    if not chunk or len(data) >= 16 * 1024**2:
+                        raise ValueError(f"Invalid JSON item in {path}")
+                    data = (data + chunk).lstrip()
+            data = data[end:]
+            first = False
+            if isinstance(item, dict):
+                yield item
+
+
+def _download_cached_json(cache_dir: Path, key: str) -> Path:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dst = cache_dir / f"{key}.json"
+    if dst.exists() and dst.stat().st_size > 0:
+        return dst
+    url = HF_DIRECT_JSON_URLS[key]
+    part = dst.with_suffix(".json.part")
+    print(f"[corpus] downloading {key} from {url}...", flush=True)
+    try:
+        with urlopen(url, timeout=180) as resp, part.open("wb") as out:
+            shutil.copyfileobj(resp, out, length=1024**2)
+        os.replace(part, dst)
+    except HTTPError as err:
+        raise RuntimeError(f"HTTP {err.code} downloading {url}") from err
+    finally:
+        part.unlink(missing_ok=True)
+    return dst
+
+
+def _try_load_hf_dataset(*args: Any, **kwargs: Any):
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        return None
+    return load_dataset(*args, **kwargs)
+
+
+def iter_web_docs(include_wikitext2: bool, wiki_train_path: Path | None) -> Iterator[tuple[str, str]]:
+    if include_wikitext2:
+        if wiki_train_path is not None and wiki_train_path.exists():
+            raw = wiki_train_path.read_text(encoding="utf-8")
+            for article in re.split(r"(?m)(?=^ = [^=].*? = $)", raw):
+                if article.strip():
+                    yield "wikitext2", article.strip()
+        else:
+            try:
+                ds = _try_load_hf_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="train")
+                if ds is not None:
+                    buf: list[str] = []
+                    for row in ds:
+                        txt = str(row.get("text", ""))
+                        if re.match(r"^ = [^=].*? = $", txt) and buf:
+                            joined = "".join(buf).strip()
+                            if joined:
+                                yield "wikitext2", joined
+                            buf = [txt]
+                        else:
+                            buf.append(txt)
+                    if buf:
+                        joined = "".join(buf).strip()
+                        if joined:
+                            yield "wikitext2", joined
+            except Exception as exc:
+                print(f"[corpus] warning: skipping WikiText-2 train ({exc})", flush=True)
+
+    ds = _try_load_hf_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
+    if ds is None:
+        raise RuntimeError(
+            "Streaming HuggingFaceFW/fineweb-edu requires the `datasets` package (`pip install datasets`)."
+        )
+    for row in ds:
+        txt = str(row.get("text", "")).strip()
+        if txt:
+            yield "fineweb_edu", txt
+
+
+def iter_chat_docs(cache_dir: Path) -> Iterator[tuple[str, str]]:
+    items: Any = None
+    try:
+        items = _try_load_hf_dataset("yahma/alpaca-cleaned", split="train", streaming=True)
+    except Exception:
+        items = None
+    if items is None:
+        items = _stream_json_array_file(_download_cached_json(cache_dir, "alpaca_cleaned"))
+
+    for idx, item in enumerate(items):
+        instr = str(item.get("instruction", "")).strip()
+        inp = str(item.get("input", "")).strip()
+        out = str(item.get("output", "")).strip()
+        if not instr or not out:
+            continue
+        user_msg = f"{instr}\n\n{inp}" if inp else instr
+        yield "alpaca_chatml", format_qwen3_chat(user_msg, out, with_system=(idx % 2 == 0))
+
+
+def iter_code_docs(cache_dir: Path) -> Iterator[tuple[str, str]]:
+    sources = (
+        ("evol_code", "nickrosh/Evol-Instruct-Code-80k-v1"),
+        ("code_alpaca", "sahil2801/CodeAlpaca-20k"),
+    )
+    yielded_any = False
+    for key, repo in sources:
+        items: Any = None
+        try:
+            items = _try_load_hf_dataset(repo, split="train", streaming=True)
+        except Exception:
+            items = None
+        if items is None:
+            try:
+                items = _stream_json_array_file(_download_cached_json(cache_dir, key))
+            except Exception as exc:
+                print(f"[corpus] warning: {repo} unavailable ({exc}); trying fallback...", flush=True)
+                continue
+        for idx, item in enumerate(items):
+            instr = str(item.get("instruction", "")).strip()
+            inp = str(item.get("input", "")).strip()
+            out = str(item.get("output", "")).strip()
+            if not instr or not out:
+                continue
+            user_msg = f"{instr}\n\n{inp}" if inp else instr
+            yielded_any = True
+            if idx % 2 == 0:
+                yield f"{key}_chatml", format_qwen3_chat(user_msg, out, with_system=(idx % 4 == 0))
+            else:
+                yield f"{key}_raw", f"{user_msg}\n\n{out}"
+        if yielded_any:
+            # Prefer Evol-Instruct-Code-80k-v1 when available; also allow fallback to CodeAlpaca if exhausted.
+            continue
+
+
+def iter_clean_math_docs(cache_dir: Path) -> Iterator[tuple[str, str]]:
+    items: Any = None
+    try:
+        items = _try_load_hf_dataset("meta-math/MetaMathQA", split="train", streaming=True)
+    except Exception:
+        items = None
+    if items is None:
+        items = _stream_json_array_file(_download_cached_json(cache_dir, "metamath"))
+
+    idx = 0
+    for item in items:
+        # STRICT clean-math filter: zero FOBAR/SV reverse templates!
+        if item.get("type") not in CLEAN_MATH_TYPES:
+            continue
+        query = str(item.get("query", "")).strip()
+        response = str(item.get("response", "")).strip()
+        if not query or not response:
+            continue
+        if idx % 2 == 0:
+            yield "metamath_ansaug_chatml", format_qwen3_chat(query, response, with_system=(idx % 4 == 0))
+        else:
+            yield "metamath_ansaug_raw", f"{query}\n\n{response}"
+        idx += 1
+
+
+def _row_subwindow_hashes(row_int32: np.ndarray, sub_len: int = 512) -> list[bytes]:
+    """Return SHA-256 digests of every aligned `sub_len`-token sub-window inside `row_int32`."""
+    arr = np.asarray(row_int32, dtype="<i4").reshape(-1)
+    win = min(sub_len, len(arr))
+    digests: list[bytes] = []
+    for start in range(0, len(arr) - win + 1, win):
+        digests.append(hashlib.sha256(arr[start : start + win].tobytes()).digest())
+    return digests
+
+
+def collect_heldout_512_hashes(
+    paths: list[Path | None],
+    tok: Any,
+    sub_len: int = 512,
+) -> set[bytes]:
+    """Collect SHA-256 digests of all `sub_len`-token windows from held-out files."""
+    hashes: set[bytes] = set()
+    for path in paths:
+        if path is None or not path.exists():
+            continue
+        if path.suffix == ".int32":
+            arr = np.fromfile(path, dtype="<i4")
+        else:
+            ids = tok.encode(path.read_text(encoding="utf-8"), add_special_tokens=False)
+            arr = np.asarray(ids, dtype="<i4")
+        n_win = len(arr) // sub_len
+        if n_win == 0:
+            continue
+        mat = arr[: n_win * sub_len].reshape(n_win, sub_len)
+        for row in mat:
+            hashes.add(hashlib.sha256(row.tobytes()).digest())
+    return hashes
+
+
+def check_corpus_disjointness(
+    corpus_path: Path,
+    row_len: int,
+    heldout_hashes: set[bytes],
+    sub_len: int = 512,
+) -> int:
+    """Verify zero sub-window overlap between corpus memmap and held-out window hashes."""
+    if not heldout_hashes:
+        return 0
+    arr = np.memmap(corpus_path, dtype="<i4", mode="r").reshape(-1, row_len)
+    overlaps = 0
+    win = min(sub_len, row_len)
+    for row in arr:
+        for h in _row_subwindow_hashes(row, sub_len=win):
+            if h in heldout_hashes:
+                overlaps += 1
+                break
+    return overlaps
+
+
+def pack_domain_rows(
+    doc_iter: Iterator[tuple[str, str]],
+    tok: Any,
+    eos_id: int,
+    out_path: Path,
+    target_rows: int,
+    row_len: int,
+    excluded_subwindows: set[bytes],
+    seen_row_hashes: set[bytes],
+    sub_len: int = 512,
+) -> dict[str, int]:
+    """Pack tokenized documents into fixed `row_len` int32 rows, rejecting any held-out overlap."""
+    packed = 0
+    rejected_overlap = 0
+    rejected_dup = 0
+    docs_used = 0
+    buf: list[int] = []
+    win = min(sub_len, row_len)
+
+    with out_path.open("wb") as stream:
+        for _src, text in doc_iter:
+            if packed >= target_rows:
+                break
+            ids = tok.encode(text, add_special_tokens=False)
+            if not ids:
+                continue
+            if ids[-1] != eos_id:
+                ids = list(ids) + [eos_id]
+            docs_used += 1
+
+            pos = 0
+            n = len(ids)
+            while pos < n and packed < target_rows:
+                need = row_len - len(buf)
+                take = min(need, n - pos)
+                buf.extend(ids[pos : pos + take])
+                pos += take
+                if len(buf) == row_len:
+                    arr = np.asarray(buf, dtype="<i4")
+                    raw = arr.tobytes()
+                    rhash = hashlib.sha256(raw).digest()
+                    sub_hashes = _row_subwindow_hashes(arr, sub_len=win)
+                    if any(sh in excluded_subwindows for sh in sub_hashes):
+                        rejected_overlap += 1
+                    elif rhash in seen_row_hashes:
+                        rejected_dup += 1
+                    else:
+                        stream.write(raw)
+                        seen_row_hashes.add(rhash)
+                        packed += 1
+                    buf = []
+
+    if packed < target_rows:
+        raise RuntimeError(
+            f"Domain stream exhausted after packing {packed}/{target_rows} rows into {out_path}"
+        )
+    return dict(packed=packed, docs_used=docs_used, rejected_overlap=rejected_overlap, rejected_dup=rejected_dup)
+
+
+def build_or_reuse_colab_corpus(
+    corpus_dir: Path,
+    tok: Any,
+    model_id: str,
+    target_tokens: int,
+    row_len: int,
+    seed: int,
+    mix_weights: dict[str, float],
+    include_wikitext2: bool,
+    wiki_train_path: Path | None,
+    heldout_paths: list[Path | None],
+) -> Path:
+    """Build or reuse `corpus_dir/train_{row_len}.int32` with strict 512-token disjointness."""
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    out_file = corpus_dir / f"train_{row_len}.int32"
+    meta_file = corpus_dir / f"corpus_meta_{row_len}.json"
+
+    total_w = sum(max(0.0, float(v)) for v in mix_weights.values())
+    if total_w <= 0.0:
+        raise ValueError("Domain mix weights must sum to a positive value")
+    norm_mix = {k: max(0.0, float(v)) / total_w for k, v in mix_weights.items()}
+
+    total_rows = max(1, int(math.ceil(target_tokens / float(row_len))))
+    domain_rows: dict[str, int] = {}
+    assigned = 0
+    keys = ["web", "chat", "code", "math"]
+    for k in keys[:-1]:
+        n_k = int(round(total_rows * norm_mix.get(k, 0.0)))
+        domain_rows[k] = n_k
+        assigned += n_k
+    domain_rows[keys[-1]] = max(0, total_rows - assigned)
+    # Adjust largest domain if rounding overshot
+    diff = total_rows - sum(domain_rows.values())
+    if diff != 0:
+        largest = max(domain_rows, key=lambda k: domain_rows[k])
+        domain_rows[largest] += diff
+
+    heldout_hashes = collect_heldout_512_hashes(heldout_paths, tok, sub_len=512)
+    heldout_digest = hashlib.sha256(b"".join(sorted(heldout_hashes))).hexdigest()
+
+    expected_signature = {
+        "row_len": row_len,
+        "num_rows": total_rows,
+        "total_tokens": total_rows * row_len,
+        "seed": seed,
+        "domain_rows": domain_rows,
+        "model_id": model_id,
+        "vocab_size": int(getattr(tok, "vocab_size", 0)),
+        "eos_token_id": int(tok.eos_token_id if tok.eos_token_id is not None else 0),
+        "heldout_512_count": len(heldout_hashes),
+        "heldout_512_digest": heldout_digest,
+        "clean_math_types": sorted(CLEAN_MATH_TYPES),
+    }
+
+    if out_file.exists() and meta_file.exists():
+        try:
+            existing = json.loads(meta_file.read_text(encoding="utf-8"))
+            expected_bytes = total_rows * row_len * 4
+            if (
+                out_file.stat().st_size == expected_bytes
+                and all(existing.get(k) == v for k, v in expected_signature.items())
+            ):
+                print(
+                    f"[corpus] reusing cached {out_file} ({total_rows:,} x {row_len} = {total_rows * row_len:,} tokens)",
+                    flush=True,
+                )
+                return out_file
+        except Exception as exc:
+            print(f"[corpus] existing metadata mismatch/unreadable ({exc}); rebuilding...", flush=True)
+
+    t0 = time.monotonic()
+    eos_id = int(tok.eos_token_id if tok.eos_token_id is not None else 0)
+    raw_cache = corpus_dir / "_raw_cache"
+    seen_row_hashes: set[bytes] = set()
+    domain_stats: dict[str, dict[str, int]] = {}
+
+    domain_iters = {
+        "web": lambda: iter_web_docs(include_wikitext2, wiki_train_path),
+        "chat": lambda: iter_chat_docs(raw_cache),
+        "code": lambda: iter_code_docs(raw_cache),
+        "math": lambda: iter_clean_math_docs(raw_cache),
+    }
+
+    with tempfile.TemporaryDirectory(prefix=".build_corpus_", dir=corpus_dir) as tmpdir:
+        tmp = Path(tmpdir)
+        part_files: dict[str, Path] = {}
+        for dom in keys:
+            n_dom = domain_rows[dom]
+            if n_dom <= 0:
+                continue
+            print(f"[corpus] packing {dom}: {n_dom:,} rows x {row_len} ({n_dom * row_len:,} tokens)...", flush=True)
+            dom_path = tmp / f"{dom}.int32"
+            stats = pack_domain_rows(
+                domain_iters[dom](),
+                tok=tok,
+                eos_id=eos_id,
+                out_path=dom_path,
+                target_rows=n_dom,
+                row_len=row_len,
+                excluded_subwindows=heldout_hashes,
+                seen_row_hashes=seen_row_hashes,
+                sub_len=512,
+            )
+            domain_stats[dom] = stats
+            part_files[dom] = dom_path
+            print(f"[corpus] {dom} done: {stats}", flush=True)
+
+        # Deterministic interleaved shuffle across domains
+        rng = random.Random(seed)
+        mmaps = {
+            dom: np.memmap(path, dtype="<i4", mode="r", shape=(domain_rows[dom], row_len))
+            for dom, path in part_files.items()
+        }
+        order: list[tuple[str, int]] = []
+        for dom, n_dom in domain_rows.items():
+            if n_dom > 0:
+                order.extend((dom, i) for i in range(n_dom))
+        rng.shuffle(order)
+
+        out_tmp = tmp / out_file.name
+        with out_tmp.open("wb") as out_s:
+            for dom, idx in order:
+                out_s.write(mmaps[dom][idx].tobytes())
+            out_s.flush()
+            os.fsync(out_s.fileno())
+        mmaps.clear()
+
+        overlaps = check_corpus_disjointness(out_tmp, row_len, heldout_hashes, sub_len=512)
+        if overlaps > 0:
+            raise RuntimeError(f"Disjointness check failed: {overlaps} rows overlapped held-out 512-token windows")
+
+        os.replace(out_tmp, out_file)
+
+    meta = {
+        **expected_signature,
+        "mix_ratios": {k: domain_rows[k] / float(total_rows) for k in keys},
+        "domain_stats": domain_stats,
+        "build_seconds": round(time.monotonic() - t0, 2),
+        "file": out_file.name,
+    }
+    meta_txt = json.dumps(meta, indent=2) + "\n"
+    meta_file.write_text(meta_txt, encoding="utf-8")
+    (corpus_dir / "corpus_meta.json").write_text(meta_txt, encoding="utf-8")
+    print(
+        f"[corpus] built {out_file} ({total_rows:,} rows = {total_rows * row_len:,} tokens) in {meta['build_seconds']}s",
+        flush=True,
+    )
+    return out_file
+
+
+# ---------------------------------------------------------------------------
+# Memmap Stream (Supports 512 / 2048 Row Lengths & Stage 1 -> Stage 2 Slicing)
+# ---------------------------------------------------------------------------
+
+
+def open_int32_rows(path: Path, row_len: int) -> np.ndarray:
+    size = path.stat().st_size
+    row_bytes = 4 * row_len
+    if size == 0 or size % row_bytes != 0:
+        raise ValueError(f"Invalid int32 corpus size {size} for row_len={row_len}: {path}")
+    return np.memmap(path, dtype="<i4", mode="r").reshape(-1, row_len)
+
+
+class FlexStream:
+    """Shuffled int32 memmap stream supporting Stage 1 slicing (e.g. 512) and Stage 2 full rows (e.g. 2048)."""
+
+    def __init__(self, path: Path, row_len: int, seq_len: int, seed: int) -> None:
+        self.path = path
+        self.row_len = row_len
+        self.seed = seed
+        self.raw = open_int32_rows(path, row_len)
+        self.epoch = 0
+        self.cursor = 0
+        self.seq_len = seq_len
+        self.data = self._view_for_seq_len(seq_len)
+        self._shuffle()
+
+    def _view_for_seq_len(self, seq_len: int) -> np.ndarray:
+        if seq_len > self.row_len:
+            raise ValueError(
+                f"Requested seq_len={seq_len} exceeds corpus row_len={self.row_len} ({self.path})"
+            )
+        if self.row_len == seq_len:
+            return self.raw
+        usable = (self.row_len // seq_len) * seq_len
+        if usable == self.row_len:
+            return self.raw.reshape(-1, seq_len)
+        # Non-divisible row_len: slice aligned prefix windows cleanly
+        return self.raw[:, :usable].reshape(-1, seq_len)
+
+    def set_seq_len(self, seq_len: int) -> None:
+        if seq_len == self.seq_len:
+            return
+        self.seq_len = seq_len
+        self.data = self._view_for_seq_len(seq_len)
+        self.epoch += 1
+        self.cursor = 0
+        self._shuffle()
+
+    def _shuffle(self) -> None:
+        rng = np.random.default_rng(self.seed + self.epoch * 1009 + self.seq_len)
+        self.order = rng.permutation(len(self.data))
+
+    def batch(self, n: int, device: torch.device) -> torch.Tensor:
+        parts = []
+        rem = n
+        while rem > 0:
+            take = min(rem, len(self.order) - self.cursor)
+            parts.append(self.order[self.cursor : self.cursor + take])
+            self.cursor += take
+            rem -= take
+            if self.cursor >= len(self.order):
+                self.epoch += 1
+                self.cursor = 0
+                self._shuffle()
+        idx = np.concatenate(parts)
+        arr = np.array(self.data[idx], dtype=np.int64, copy=True)
+        return torch.from_numpy(arr).to(device=device, dtype=torch.long)
+
+
+# ---------------------------------------------------------------------------
+# Model Conversion, Warm-Start Checkpoint Loading, Calibration & Export
+# ---------------------------------------------------------------------------
+
+
+def load_hf_causal_lm(model_id: str, dtype: torch.dtype) -> nn.Module:
+    from transformers import AutoModelForCausalLM
+
+    kwargs: dict[str, Any] = {"attn_implementation": "sdpa"}
+    try:
+        return AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, **kwargs)
+    except TypeError:
+        return AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=dtype, **kwargs)
+
+
+def build_conversion_spec(teacher: nn.Module, a: argparse.Namespace) -> tuple[ConversionSpec, int]:
+    num_src_layers = len(teacher.model.layers)
+    coarse = num_src_layers - a.num_local_dec_layers
+    if coarse < 1:
+        raise ValueError(
+            f"Split needs at least 1 encoder layer (teacher has {num_src_layers}, "
+            f"--num-local-dec-layers={a.num_local_dec_layers})"
+        )
+    lora_enabled = a.adapt_mode == "lora"
+
+    spec_field_names = {f.name for f in dataclass_fields(ConversionSpec)}
+    kwargs: dict[str, Any] = dict(
+        chunk_sizes=(4,),
+        converter_prefix_lengths=(a.converter_prefix_len,),
+        encoder_layers=(coarse,),
+        decoder_layers=(a.num_local_dec_layers,),
+        grounded_l1_recgen=True,
+        boundary_biased_chunker=(a.chunker_init == "boundary_biased"),
+        token_adapter_type=a.token_adapter_type,
+        token_adapter_hidden_dim=(a.token_adapter_hidden_dim or None),
+        decoder_overlap_tokens=a.decoder_overlap_tokens,
+        early_token_layers=a.early_token_layers,
+        recursive_loss_weight=0.0,
+        freeze_coarse_backbone=lora_enabled,
+        lora=LoRAConfig(
+            enabled=lora_enabled,
+            rank=a.lora_rank if lora_enabled else 0,
+            alpha=a.lora_alpha,
+            target_modules=(
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "gate_proj",
+                "up_proj",
+                "down_proj",
+            ),
+        ),
+    )
+
+    # Forward-compatible optional ConversionSpec flags
+    tap_layers = parse_int_list(a.encoder_tap_layers)
+    global_layers = parse_int_list(a.encoder_global_layers)
+    optional_requests: list[tuple[str, Any, bool]] = [
+        ("encoder_tap_layers", tap_layers, len(tap_layers) > 0),
+        (
+            "encoder_sliding_window",
+            (a.encoder_sliding_window if a.encoder_sliding_window > 0 else None),
+            a.encoder_sliding_window > 0,
+        ),
+        ("encoder_global_layers", global_layers, len(global_layers) > 0),
+        ("mtp_draft_steps", a.mtp_draft_steps, a.mtp_draft_steps > 0),
+    ]
+    for field_name, value, explicitly_requested in optional_requests:
+        if field_name in spec_field_names:
+            kwargs[field_name] = value
+        elif explicitly_requested:
+            raise ValueError(
+                f"Option --{field_name.replace('_', '-')} was requested ({value!r}), "
+                f"but ConversionSpec in this codebase does not define field '{field_name}'."
+            )
+
+    return ConversionSpec(**kwargs), coarse - 1
+
+
+def unwrap_state_dict(raw: Any) -> dict[str, torch.Tensor]:
+    if isinstance(raw, dict):
+        if "model_state_dict" in raw and isinstance(raw["model_state_dict"], dict):
+            return raw["model_state_dict"]
+        if "model" in raw and isinstance(raw["model"], dict):
+            return raw["model"]
+        return raw
+    raise ValueError(f"Unsupported checkpoint payload type: {type(raw).__name__}")
+
+
+def load_init_checkpoint(model: RecGenModel, ckpt_path: Path, teacher: nn.Module) -> None:
+    """Load a full or stripped non-embed checkpoint into `model`, auto-restoring frozen teacher embeddings."""
+    state = unwrap_state_dict(torch.load(ckpt_path, map_location="cpu", weights_only=True))
+    emb_w = teacher.model.embed_tokens.weight.detach().to(device="cpu", dtype=model.dec_embed.weight.dtype)
+    head_w = teacher.lm_head.weight.detach().to(device="cpu", dtype=model.lm_head.weight.dtype)
+    if "enc_embed.weight" not in state:
+        state["enc_embed.weight"] = emb_w
+    if "dec_embed.weight" not in state:
+        state["dec_embed.weight"] = emb_w
+    if "lm_head.weight" not in state:
+        state["lm_head.weight"] = head_w
+
+    # If the checkpoint contains merged weights while `model` uses LoRA, map base weights cleanly.
+    model_keys = set(model.state_dict().keys())
+    if any(k.endswith(".base.weight") for k in model_keys) and not any(k.endswith(".base.weight") for k in state):
+        remapped: dict[str, torch.Tensor] = {}
+        for k, v in state.items():
+            base_k = k[:-7] + ".base.weight" if k.endswith(".weight") else (k[:-5] + ".base.bias" if k.endswith(".bias") else k)
+            if base_k in model_keys:
+                remapped[base_k] = v
+            else:
+                remapped[k] = v
+        # Keep fresh LoRA A/B weights initialized in model
+        for k, v in model.state_dict().items():
+            if k.endswith((".lora_a", ".lora_b")) and k not in remapped:
+                remapped[k] = v.detach().cpu()
+        state = remapped
+
+    if "decoders.0.norm.weight" in state and getattr(model.decoders[0], "norm", None) is None:
+        model.decoders[0].norm = RMSNorm(model.config.decoder_embed_dim, eps=model.config.rms_norm_eps).to(
+            device=model.dec_embed.weight.device
+        )
+
+    model.load_state_dict(state, strict=True)
+    # Keep trainable parameters in FP32 master weights
+    for p in model.parameters():
+        if p.requires_grad:
+            p.data = p.data.float()
+    print(f"[init] warm-started weights from {ckpt_path}", flush=True)
+
+
+def convert_student(teacher: nn.Module, a: argparse.Namespace) -> tuple[RecGenModel, int]:
+    spec, boundary_layer = build_conversion_spec(teacher, a)
+    m, _ = convert_from_hf_causal_lm(teacher, spec)
+    for mod in (m.enc_embed, m.dec_embed, m.lm_head):
+        assert not mod.weight.requires_grad
+    for p in m.parameters():
+        if p.requires_grad:
+            p.data = p.data.float()
+    if a.init_from_ckpt is not None:
+        load_init_checkpoint(m, a.init_from_ckpt, teacher)
+    m.set_gradient_checkpointing(a.grad_ckpt)
+    n_train = sum(p.numel() for p in m.parameters() if p.requires_grad)
+    print(f"[model] embed_tokens & lm_head frozen; trainable params={n_train:,}, boundary_layer={boundary_layer}", flush=True)
+    return m, boundary_layer
+
+
+@torch.no_grad()
+def export_merged_bf16_state_dict(
+    m: RecGenModel,
+    strip_embeddings: bool = True,
+) -> dict[str, torch.Tensor]:
+    """Export CPU BF16 state_dict, non-destructively merging any LoRALinear adapters.
+
+    When `strip_embeddings=True`, omits frozen `enc_embed.weight`, `dec_embed.weight`, and
+    `lm_head.weight` (saving 311-622 MB on Colab exports).
+    """
+    lora_prefixes: dict[str, LoRALinear] = {}
+    for mod_name, mod in m.named_modules():
+        if isinstance(mod, LoRALinear):
+            lora_prefixes[mod_name] = mod
+
+    raw_sd = m.state_dict()
+    unique: dict[tuple[int, tuple[int, ...], tuple[int, ...]], torch.Tensor] = {}
+    out: dict[str, torch.Tensor] = {}
+    handled_lora: set[str] = set()
+
+    for name, tensor in raw_sd.items():
+        if strip_embeddings and name in STRIPPED_EMBED_KEYS:
+            continue
+
+        # Check if this parameter belongs to a LoRALinear wrapper
+        matched_prefix = None
+        for pref in lora_prefixes:
+            if name.startswith(pref + "."):
+                matched_prefix = pref
+                break
+
+        if matched_prefix is not None:
+            if matched_prefix in handled_lora:
+                continue
+            handled_lora.add(matched_prefix)
+            mod = lora_prefixes[matched_prefix]
+            delta = (mod.lora_b.detach().float() @ mod.lora_a.detach().float()) * float(mod.scaling)
+            merged_w = (mod.base.weight.detach().float() + delta).to(device="cpu", dtype=torch.bfloat16)
+            out[f"{matched_prefix}.weight"] = merged_w
+            if mod.base.bias is not None:
+                out[f"{matched_prefix}.bias"] = mod.base.bias.detach().to(device="cpu", dtype=torch.bfloat16)
+            continue
+
+        key = (tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()))
+        if key not in unique:
+            unique[key] = tensor.detach().to(device="cpu", dtype=torch.bfloat16)
+        out[name] = unique[key]
+
+    return out
+
+
+def atomic_save(obj: Any, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    try:
+        torch.save(obj, tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        print(json.dumps(record, allow_nan=False), file=f)
+
+
+# ---------------------------------------------------------------------------
+# Optimizer & Staged Unfreezing + Cosine LR Schedule
+# ---------------------------------------------------------------------------
+
+
+def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.Optimizer, list[nn.Parameter]]:
+    """Build AdamW with separate groups: bridges, decoder, encoder, lora."""
+    grouped: dict[tuple[str, float], list[nn.Parameter]] = defaultdict(list)
+    backbone_params: list[nn.Parameter] = []
+
+    for name, p in m.named_parameters():
+        if not p.requires_grad:
+            continue
+        if name.endswith((".lora_a", ".lora_b")):
+            group = "lora"
+            backbone_params.append(p)
+        elif name.startswith(("decoders.", "early_token_decoder.", "final_norm.")):
+            group = "decoder"
+            backbone_params.append(p)
+        elif name.startswith("encoders."):
+            group = "encoder"
+            backbone_params.append(p)
+        else:
+            group = "bridges"
+        wd = a.weight_decay if p.ndim >= 2 else 0.0
+        grouped[(group, wd)].append(p)
+
+    lr_map = {
+        "bridges": a.lr_bridges,
+        "decoder": a.lr_decoder,
+        "encoder": a.lr_encoder,
+        "lora": a.lr_lora,
+    }
+    param_groups = []
+    for (gname, wd), params in grouped.items():
+        peak = lr_map[gname]
+        param_groups.append(
+            dict(name=gname, params=params, peak=peak, lr=peak, weight_decay=wd)
+        )
+
+    use_fused = m.lm_head.weight.is_cuda
+    opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
+    return opt, backbone_params
+
+
+def apply_lr_and_unfreeze_schedule(
+    opt: torch.optim.Optimizer,
+    step: int,
+    total_steps: int,
+    a: argparse.Namespace,
+    backbone_params: list[nn.Parameter],
+) -> tuple[dict[str, float], bool]:
+    """Apply staged backbone unfreezing + linear ramp + cosine decay to 10% of peak.
+
+    Args:
+        step: 0-indexed optimizer step (`0 .. total_steps - 1`).
+    Returns:
+        (lrs_by_group_name, is_backbone_frozen)
+    """
+    S = max(1, int(total_steps))
+    s = step + 1  # 1-indexed
+
+    freeze_steps = int(round(a.freeze_backbone_frac * S)) if a.freeze_backbone_frac > 0.0 else 0
+    freeze_steps = min(freeze_steps, max(0, S - 1))
+    ramp_steps = int(round(a.unfreeze_ramp_frac * S)) if a.unfreeze_ramp_frac > 0.0 else 0
+    if a.unfreeze_ramp_frac > 0.0 and ramp_steps == 0:
+        ramp_steps = 1
+
+    warmup_steps = max(1, math.ceil(a.warmup_frac * S)) if a.warmup_frac > 0.0 else 0
+
+    # Always-active bridges schedule: linear warmup -> cosine decay to 10% of peak
+    if warmup_steps > 0 and s <= warmup_steps:
+        bridge_factor = s / float(warmup_steps)
+    else:
+        prog = min(1.0, max(0.0, (s - warmup_steps) / float(max(1, S - warmup_steps))))
+        bridge_factor = 0.55 + 0.45 * math.cos(math.pi * prog)
+
+    # Backbone schedule (decoder, encoder, lora)
+    backbone_frozen = step < freeze_steps
+    for p in backbone_params:
+        p.requires_grad_(not backbone_frozen)
+
+    if backbone_frozen:
+        backbone_factor = 0.0
+    elif freeze_steps == 0 and ramp_steps == 0:
+        backbone_factor = bridge_factor
+    else:
+        u = step - freeze_steps + 1  # 1-indexed step since unfreezing
+        ramp = min(1.0, u / float(ramp_steps)) if ramp_steps > 0 else 1.0
+        decay_start = freeze_steps + ramp_steps
+        if s <= decay_start:
+            cos_factor = 1.0
+        else:
+            prog = min(1.0, max(0.0, (s - decay_start) / float(max(1, S - decay_start))))
+            cos_factor = 0.55 + 0.45 * math.cos(math.pi * prog)
+        backbone_factor = ramp * cos_factor
+
+    lrs: dict[str, float] = {}
+    for group in opt.param_groups:
+        gname = group["name"]
+        factor = bridge_factor if gname == "bridges" else backbone_factor
+        lr = group["peak"] * factor
+        group["lr"] = lr
+        lrs[gname] = lr
+
+    return lrs, backbone_frozen
+
+
+# ---------------------------------------------------------------------------
+# Forward Helpers, Calibration, On-Policy Rollouts & Step Update
+# ---------------------------------------------------------------------------
+
+
+def resolve_amp_dtype(device: torch.device, requested: str = "auto") -> torch.dtype:
+    if device.type != "cuda":
+        return torch.float32
+    if requested == "bf16":
+        return torch.bfloat16
+    if requested == "fp16":
+        return torch.float16
+    # On NVIDIA Turing (SM 7.5, e.g. T4), native BF16 tensor cores are absent; use FP16 + GradScaler.
+    if getattr(torch.version, "hip", None) is None:
+        major, _ = torch.cuda.get_device_capability(device)
+        if major < 8:
+            return torch.float16
+    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+
+def autocast_ctx(x: torch.Tensor, amp_dtype: torch.dtype = torch.bfloat16):
+    return torch.autocast("cuda", dtype=amp_dtype) if x.is_cuda else nullcontext()
+
+
+@torch.no_grad()
+def teacher_targets(teacher: nn.Module, x: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
+    captured: list[torch.Tensor] = []
+
+    def hook(_, _inputs, output):
+        h = output[0] if isinstance(output, tuple) else output
+        captured.append(h[:, 3::4].contiguous())
+
+    handle = teacher.model.layers[layer].register_forward_hook(hook)
+    try:
+        h = teacher.model(input_ids=x, use_cache=False).last_hidden_state
+    finally:
+        handle.remove()
+    return h, captured[0]
+
+
+@torch.no_grad()
+def calibrate_student(
+    m: RecGenModel, teacher: nn.Module, x: torch.Tensor, layer: int, amp_dtype: torch.dtype = torch.bfloat16
+) -> None:
+    def median_rms(h: torch.Tensor) -> float:
+        return float(h.float().square().mean(-1).sqrt().median().item())
+
+    with autocast_ctx(x, amp_dtype):
+        _, boundary = teacher_targets(teacher, x, layer)
+        embed = median_rms(teacher.model.embed_tokens(x[:, 3::4]))
+        target = median_rms(boundary)
+
+        def measure() -> dict[str, float]:
+            emb = m.enc_embed(x)
+            chunk = m.chunkers[0](emb)
+            enc_out = m.encoders[0](chunk)
+            enc = enc_out[0]
+            adapter_rms = (
+                median_rms(m.dec_token_adapter.norm(emb[:, 3::4]))
+                if hasattr(m.dec_token_adapter, "norm")
+                else median_rms(emb[:, 3::4])
+            )
+            return dict(chunker=median_rms(chunk), encoder=median_rms(enc), adapter=adapter_rms)
+
+        before = measure()
+        m.calibrate_boundary_gains(embed, target)
+        after = measure()
+        print(
+            json.dumps(
+                dict(
+                    event="boundary_calibration",
+                    boundary_layer=layer,
+                    teacher_embed=round(embed, 5),
+                    teacher_boundary=round(target, 5),
+                    before=before,
+                    after=after,
+                )
+            ),
+            flush=True,
+        )
+
+
+def student_forward_packed(
+    m: RecGenModel,
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Run grounded L=1 parallel student forward pass.
+
+    Uses the fast packed path when encoder taps and MTP are inactive, and falls back to
+    `m.forward(..., return_logits=False, return_boundary_state=True)` for forward compatibility
+    when encoder taps or MTP heads are enabled.
+    """
+    has_taps = bool(getattr(m.config, "encoder_tap_layers", ()))
+    has_mtp = int(getattr(m.config, "mtp_draft_steps", 0)) > 0
+
+    if not has_taps and not has_mtp:
+        top = m._encode_blocks(x)[-1]
+        start = m.start_latent.to(top.dtype).expand(x.shape[0], 1, -1)
+        cond = torch.cat((start, top[:, :-1]), dim=1)
+        hidden = m.final_norm(m._decode_token_level_teacher_forced(cond, x))
+        return hidden, top, None
+
+    out = m.forward(x, return_states=False, return_logits=False, return_boundary_state=True)
+    top = out.encoder_top_state
+    assert top is not None
+    mtp_loss = getattr(out, "mtp_loss", None)
+    if mtp_loss is None and has_mtp and getattr(m, "mtp_drafter", None) is not None and out.top_cond is not None:
+        mtp_loss, _ = m.compute_mtp_losses(out.token_hiddens, out.top_cond, x)
+    return out.token_hiddens, top, mtp_loss
+
+
+def verify_shared_head(m: RecGenModel, teacher: nn.Module, requested: bool) -> bool:
+    if not requested:
+        return False
+    if m.lm_head.weight.requires_grad:
+        return False
+    if m.lm_head.weight.shape != teacher.lm_head.weight.shape or m.lm_head.weight.dtype != teacher.lm_head.weight.dtype:
+        return False
+    return bool(torch.equal(m.lm_head.weight, teacher.lm_head.weight))
+
+
+@torch.no_grad()
+def generate_onpolicy_rollouts(
+    m: RecGenModel,
+    prompts: torch.Tensor,
+    gen_len: int,
+    eos_id: int | None,
+    temperature: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Generate student continuations of length `gen_len` with strict post-EOS masking."""
+    prev_training = m.training
+    m.eval()
+    try:
+        seq, _ = m.generate(
+            prompts,
+            max_new_tokens=gen_len,
+            mode="recgen",
+            temperature=float(temperature),
+            eos_token_id=eos_id,
+        )
+    finally:
+        m.train(prev_training)
+
+    p_len = prompts.shape[1]
+    target_len = p_len + gen_len
+    pad_tok = eos_id if eos_id is not None else 0
+    if seq.shape[1] < target_len:
+        pad = torch.full((seq.shape[0], target_len - seq.shape[1]), pad_tok, dtype=seq.dtype, device=seq.device)
+        seq = torch.cat([seq, pad], dim=1)
+    full_seq = seq[:, :target_len]
+    cont = full_seq[:, p_len:]
+
+    if eos_id is not None:
+        is_eos = cont == eos_id
+        # First EOS stays valid; strictly post-EOS positions are masked out.
+        prior_eos = torch.cumsum(is_eos.int(), dim=1) - is_eos.int()
+        cont_mask = prior_eos == 0
+    else:
+        cont_mask = torch.ones_like(cont, dtype=torch.bool)
+
+    return full_seq, cont_mask
+
+
+def train_step(
+    m: RecGenModel,
+    teacher: nn.Module,
+    opt: torch.optim.Optimizer,
+    gold_batches: list[torch.Tensor],
+    layer: int,
+    tile_size: int,
+    shared_head: bool,
+    compile_t1: bool,
+    max_grad_norm: float,
+    mtp_loss_weight: float = 0.25,
+    onpolicy_batch: tuple[torch.Tensor, torch.Tensor, int] | None = None,
+    onpolicy_weight: float = 0.0,
+    onpolicy_micro_bsz: int = 8,
+    amp_dtype: torch.dtype = torch.bfloat16,
+    scaler: torch.amp.GradScaler | None = None,
+) -> dict[str, Any]:
+    """Run one optimizer step with gradient accumulation and optional on-policy rollout KL."""
+    opt.zero_grad(set_to_none=True)
+    n_accum = len(gold_batches)
+    has_onpolicy = onpolicy_batch is not None and onpolicy_weight > 0.0
+    gold_scale = (1.0 - onpolicy_weight) if has_onpolicy else 1.0
+    micro_scale = gold_scale / float(n_accum)
+
+    device = gold_batches[0].device
+    ce_acc = torch.zeros((), device=device, dtype=torch.float32)
+    kl_acc = torch.zeros((), device=device, dtype=torch.float32)
+    hid_acc = torch.zeros((), device=device, dtype=torch.float32)
+    bnd_acc = torch.zeros((), device=device, dtype=torch.float32)
+    mtp_acc = torch.zeros((), device=device, dtype=torch.float32)
+    gold_loss_acc = torch.zeros((), device=device, dtype=torch.float32)
+
+    for x in gold_batches:
+        with autocast_ctx(x, amp_dtype):
+            target, boundary = teacher_targets(teacher, x, layer)
+            hidden, top, mtp_loss = student_forward_packed(m, x)
+            assert boundary.shape == top.shape, f"boundary {boundary.shape} != top {top.shape}"
+            s = hidden[:, 1:].flatten(0, 1)
+            th = target[:, :-1].flatten(0, 1)
+            dense, ce, kl = tiled_linear_dense_ce_kd(
+                s,
+                m.lm_head.weight,
+                x[:, 1:].reshape(-1),
+                teacher_hiddens=th,
+                teacher_lm_head_weight=teacher.lm_head.weight,
+                kl_weight=1.0,
+                tile_size=tile_size,
+                shared_head=shared_head,
+                compile_t1=compile_t1,
+            )
+            hid = cosine_distance_loss(s, th)
+            bnd = compute_boundary_matching_loss(top, boundary)
+            gold_loss = dense + 0.1 * hid + 0.25 * bnd
+            if mtp_loss is not None and mtp_loss_weight > 0.0:
+                gold_loss = gold_loss + mtp_loss_weight * mtp_loss
+                mtp_acc = mtp_acc + mtp_loss.detach().float() / float(n_accum)
+
+        scaled_gold = gold_loss * micro_scale
+        if scaler is not None and scaler.is_enabled():
+            scaler.scale(scaled_gold).backward()
+        else:
+            scaled_gold.backward()
+        gold_loss_acc = gold_loss_acc + gold_loss.detach().float() / float(n_accum)
+        ce_acc = ce_acc + ce.float() / float(n_accum)
+        kl_acc = kl_acc + kl.float() / float(n_accum)
+        hid_acc = hid_acc + hid.detach().float() / float(n_accum)
+        bnd_acc = bnd_acc + bnd.detach().float() / float(n_accum)
+
+    onpolicy_kl = torch.zeros((), device=device, dtype=torch.float32)
+    onpolicy_tokens = 0
+    if has_onpolicy:
+        assert onpolicy_batch is not None
+        roll_seq, cont_mask, p_len = onpolicy_batch
+        onpolicy_tokens = int(cont_mask.sum().item())
+        if onpolicy_tokens > 0:
+            step_chunk = max(1, int(onpolicy_micro_bsz))
+            total_on_kl_weighted = torch.zeros((), device=device, dtype=torch.float32)
+            for start in range(0, roll_seq.shape[0], step_chunk):
+                end = min(roll_seq.shape[0], start + step_chunk)
+                r_sub = roll_seq[start:end]
+                m_sub = cont_mask[start:end]
+                n_sub = int(m_sub.sum().item())
+                if n_sub == 0:
+                    continue
+                frac = float(n_sub) / float(onpolicy_tokens)
+                with autocast_ctx(r_sub, amp_dtype):
+                    with torch.no_grad():
+                        t_roll = teacher.model(input_ids=r_sub, use_cache=False).last_hidden_state
+                    h_roll, _, _ = student_forward_packed(m, r_sub)
+                    # Alignment: student hidden[:, k] predicts roll_seq[:, k]; teacher t_roll[:, k-1] predicts roll_seq[:, k].
+                    s_on = h_roll[:, p_len:][m_sub]
+                    th_on = t_roll[:, p_len - 1 : -1][m_sub]
+                    tgt_on = r_sub[:, p_len:][m_sub]
+                    on_comb, _, on_kl_det = tiled_linear_dense_ce_kd(
+                        s_on,
+                        m.lm_head.weight,
+                        tgt_on,
+                        teacher_hiddens=th_on,
+                        teacher_lm_head_weight=teacher.lm_head.weight,
+                        ce_weight=0.0,
+                        kl_weight=1.0,
+                        temperature=1.0,
+                        tile_size=tile_size,
+                        shared_head=shared_head,
+                        compile_t1=compile_t1,
+                    )
+                scaled_on = on_comb * (onpolicy_weight * frac)
+                if scaler is not None and scaler.is_enabled():
+                    scaler.scale(scaled_on).backward()
+                else:
+                    scaled_on.backward()
+                total_on_kl_weighted = total_on_kl_weighted + on_kl_det.float() * frac
+                del t_roll, h_roll, s_on, th_on, on_comb
+            onpolicy_kl = total_on_kl_weighted
+
+    total_reported = gold_loss_acc * gold_scale + onpolicy_kl * (onpolicy_weight if onpolicy_tokens > 0 else 0.0)
+    if scaler is not None and scaler.is_enabled():
+        scaler.unscale_(opt)
+    trainable = [p for p in m.parameters() if p.requires_grad]
+    norm = torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm) if trainable else torch.zeros((), device=device)
+
+    values = torch.stack((total_reported, ce_acc, kl_acc, hid_acc, bnd_acc, mtp_acc, onpolicy_kl, norm.float())).tolist()
+    valid = all(math.isfinite(v) for v in values)
+    if scaler is not None and scaler.is_enabled():
+        if valid:
+            scaler.step(opt)
+        scaler.update()
+    elif valid:
+        opt.step()
+    return dict(
+        zip(("loss", "ce", "kl", "hid", "boundary", "mtp", "onpolicy_kl", "grad_norm"), values),
+        onpolicy_tokens=onpolicy_tokens,
+        skipped=not valid,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Validation Evaluation
+# ---------------------------------------------------------------------------
+
+
+def load_eval_datasets(
+    a: argparse.Namespace,
+    tok: Any,
+    corpus_path: Path,
+    corpus_row_len: int,
+) -> dict[str, np.ndarray]:
+    datasets: dict[str, np.ndarray] = {}
+    win_len = 512
+    max_win = a.eval_windows
+
+    def _load_split(path: Path) -> np.ndarray:
+        if path.samefile(corpus_path):
+            raise ValueError(f"Validation file aliases training corpus: {path}")
+        if path.suffix == ".int32":
+            arr = np.fromfile(path, dtype="<i4")
+        else:
+            ids = tok.encode(path.read_text(encoding="utf-8"), add_special_tokens=False)
+            arr = np.asarray(ids, dtype="<i4")
+        n_full = min(max_win, len(arr) // win_len)
+        if n_full < 1:
+            raise ValueError(f"Validation file {path} has fewer than {win_len} tokens")
+        return arr[: n_full * win_len].reshape(n_full, win_len)
+
+    if a.wiki_valid is not None and a.wiki_valid.exists():
+        datasets["wt2"] = _load_split(a.wiki_valid)
+    elif a.auto_download_wiki_val and a.local_corpus_file is None:
+        try:
+            ds = _try_load_hf_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="validation")
+            if ds is not None:
+                raw_txt = "".join(str(r.get("text", "")) for r in ds)
+                ids = tok.encode(raw_txt, add_special_tokens=False)
+                arr = np.asarray(ids, dtype="<i4")
+                n_full = min(max_win, len(arr) // win_len)
+                if n_full > 0:
+                    datasets["wt2"] = arr[: n_full * win_len].reshape(n_full, win_len)
+                    print(f"[eval] loaded WikiText-2 validation from HF ({n_full} x {win_len})", flush=True)
+        except Exception as exc:
+            print(f"[eval] warning: could not auto-load WikiText-2 val ({exc})", flush=True)
+
+    if a.c4_val is not None and a.c4_val.exists():
+        datasets["c4"] = _load_split(a.c4_val)
+
+    # Verify held-out disjointness against training corpus
+    if datasets:
+        heldout = {
+            hashlib.sha256(row.tobytes()).digest()
+            for split in datasets.values()
+            for row in split
+        }
+        overlaps = check_corpus_disjointness(corpus_path, corpus_row_len, heldout, sub_len=win_len)
+        if overlaps > 0:
+            raise ValueError(f"Validation leakage detected: {overlaps} training rows overlap held-out windows")
+
+    return datasets
+
+
+@torch.no_grad()
+def evaluate_windows(
+    m: RecGenModel,
+    tok: Any,
+    datasets: dict[str, np.ndarray],
+    output_dir: Path,
+    tile_size: int,
+    step: int,
+    device: torch.device,
+    log_samples: bool = True,
+    amp_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[dict[str, float | None], float]:
+    prev_training = m.training
+    m.eval()
+    stats: dict[str, float | None] = {"val_wt2_ppl": None, "val_c4_ppl": None}
+    means: list[float] = []
+    try:
+        ctx = torch.autocast("cuda", dtype=amp_dtype) if device.type == "cuda" else nullcontext()
+        with ctx:
+            for name, data in datasets.items():
+                seq_len = int(data.shape[1])
+                warmup = 32 if seq_len >= 64 else 4
+                scored_per_offset = (seq_len - warmup) // 4
+                sums = torch.zeros(4, device=device, dtype=torch.float64)
+                for row in data:
+                    x = torch.tensor(np.array(row, copy=True), device=device, dtype=torch.long).unsqueeze(0)
+                    h, _, _ = student_forward_packed(m, x)
+                    losses = []
+                    for i in range(warmup, seq_len, tile_size):
+                        end = min(i + tile_size, seq_len)
+                        z = m.lm_head(h[0, i:end]).float()
+                        losses.append(F.cross_entropy(z, x[0, i:end], reduction="none"))
+                    sums += torch.cat(losses).view(-1, 4).sum(0)
+                nll = sums / float(len(data) * scored_per_offset)
+                mean_nll = float(nll.mean().item())
+                means.append(mean_nll)
+                stats[f"val_{name}_ppl"] = math.exp(min(mean_nll, 50.0))
+                for idx_off, val_off in enumerate(nll.tolist()):
+                    stats[f"val_{name}_off{idx_off}_ppl"] = math.exp(min(val_off, 50.0))
+
+            if log_samples and tok is not None:
+                for prompt in PROMPTS:
+                    enc = tok(prompt, return_tensors="pt")
+                    x = enc.input_ids.to(device) if hasattr(enc, "input_ids") else enc["input_ids"].to(device)
+                    ids, _ = m.generate(
+                        x,
+                        max_new_tokens=32,
+                        mode="recgen",
+                        temperature=0.0,
+                        eos_token_id=tok.eos_token_id,
+                    )
+                    sample = tok.decode(ids[0, x.shape[1] :], skip_special_tokens=True)
+                    append_jsonl(output_dir / "samples.jsonl", dict(step=step, prompt=prompt, continuation=sample))
+    finally:
+        m.train(prev_training)
+
+    score = (sum(means) / len(means)) if means else math.inf
+    return stats, score
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 Micro-Batch & Accumulation Resolution
+# ---------------------------------------------------------------------------
+
+
+def resolve_stage_schedule(
+    base_batch_size: int,
+    base_grad_accum: int,
+    stage1_seq_len: int,
+    stage2_seq_len: int,
+) -> tuple[int, int]:
+    """Adjust Stage 2 micro-batch size and grad_accum to keep tokens/step constant."""
+    target_tokens = base_batch_size * base_grad_accum * stage1_seq_len
+    ratio = float(stage2_seq_len) / float(stage1_seq_len)
+    s2_micro = max(1, int(round(base_batch_size / ratio)))
+    s2_accum = max(1, int(round(target_tokens / float(s2_micro * stage2_seq_len))))
+    return s2_micro, s2_accum
+
+
+# ---------------------------------------------------------------------------
+# Main Training Loop
+# ---------------------------------------------------------------------------
+
+
+def run_training(
+    m: RecGenModel,
+    teacher: nn.Module,
+    boundary_layer: int,
+    stream: FlexStream,
+    prompt_stream: FlexStream | None,
+    tok: Any,
+    datasets: dict[str, np.ndarray],
+    a: argparse.Namespace,
+    device: torch.device,
+) -> dict[str, Any]:
+    start = time.monotonic()
+    a.output_dir.mkdir(parents=True, exist_ok=True)
+    opt, backbone_params = build_optimizer(m, a)
+    shared_head = verify_shared_head(m, teacher, a.shared_head)
+    amp_dtype = resolve_amp_dtype(device, getattr(a, "amp_dtype", "auto"))
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
+
+    # Save exported config (always lora.enabled=False because exported weights are merged)
+    export_cfg = replace(m.config, lora=LoRAConfig(enabled=False))
+    export_cfg.save_json(a.output_dir / "recgen_config.json")
+
+    stage2_enabled = a.stage2_seq_len > a.seq_len
+    stage2_start_step = int(round(a.stage2_start_frac * a.total_steps)) if stage2_enabled else a.total_steps + 1
+    s2_micro, s2_accum = (
+        resolve_stage_schedule(a.batch_size, a.grad_accum, a.seq_len, a.stage2_seq_len)
+        if stage2_enabled
+        else (a.batch_size, a.grad_accum)
+    )
+
+    onpolicy_start_step = int(round(a.onpolicy_start_frac * a.total_steps))
+    onpolicy_call_idx = 0
+
+    best_score = math.inf
+    last_eval_step = -1
+    tokens_seen = 0
+    val_stats: dict[str, float | None] = {"val_wt2_ppl": None, "val_c4_ppl": None}
+    deadline = (start + 60.0 * a.max_minutes) if a.max_minutes > 0.0 else float("inf")
+
+    def save_best_and_summary(step_idx: int, score: float, force_save: bool = False) -> None:
+        nonlocal best_score
+        if score < best_score or (force_save and not (a.output_dir / "best_nonembed_bf16.pt").exists()):
+            best_score = min(best_score, score)
+            export_cfg.save_json(a.output_dir / "recgen_config.json")
+            atomic_save(export_merged_bf16_state_dict(m, strip_embeddings=True), a.output_dir / "best_nonembed_bf16.pt")
+            if a.save_full_weights:
+                atomic_save(export_merged_bf16_state_dict(m, strip_embeddings=False), a.output_dir / "best_full_bf16.pt")
+
+    print(
+        f"[train] total_steps={a.total_steps}, stage1=(bsz={a.batch_size}, accum={a.grad_accum}, seq={a.seq_len}), "
+        f"stage2={'off' if not stage2_enabled else f'(step>={stage2_start_step}, bsz={s2_micro}, accum={s2_accum}, seq={a.stage2_seq_len})'}, "
+        f"freeze_frac={a.freeze_backbone_frac}, ramp_frac={a.unfreeze_ramp_frac}, "
+        f"onpolicy=(frac={a.onpolicy_frac}, start_step={onpolicy_start_step}, every={a.onpolicy_every}), "
+        f"shared_head={shared_head}",
+        flush=True,
+    )
+
+    step = 0
+    while step < a.total_steps and time.monotonic() < deadline:
+        tick = time.monotonic()
+
+        # Stage 1 -> Stage 2 transition
+        in_stage2 = stage2_enabled and step >= stage2_start_step
+        active_seq = a.stage2_seq_len if in_stage2 else a.seq_len
+        active_bsz = s2_micro if in_stage2 else a.batch_size
+        active_accum = s2_accum if in_stage2 else a.grad_accum
+        if stream.seq_len != active_seq:
+            stream.set_seq_len(active_seq)
+            print(
+                f"[train] entering Stage 2 at step={step}: seq_len={active_seq}, "
+                f"micro_bsz={active_bsz}, grad_accum={active_accum}, "
+                f"tokens/step={active_bsz * active_accum * active_seq}",
+                flush=True,
+            )
+
+        lrs, backbone_frozen = apply_lr_and_unfreeze_schedule(opt, step, a.total_steps, a, backbone_params)
+
+        gold_batches = [stream.batch(active_bsz, device) for _ in range(active_accum)]
+        step_tokens = sum(int(b.numel()) for b in gold_batches)
+
+        # On-policy loop-killer rollout
+        onpolicy_batch = None
+        onpolicy_w = 0.0
+        if (
+            a.onpolicy_frac > 0.0
+            and prompt_stream is not None
+            and step >= onpolicy_start_step
+            and ((step - onpolicy_start_step) % a.onpolicy_every == 0)
+        ):
+            gold_sup_per_cycle = active_bsz * active_accum * (active_seq - 1) * a.onpolicy_every
+            target_on_toks = gold_sup_per_cycle * (a.onpolicy_frac / (1.0 - a.onpolicy_frac))
+            roll_bsz = max(2, int(round(target_on_toks / float(a.onpolicy_gen_len))))
+            if roll_bsz % 2 != 0:
+                roll_bsz += 1
+            # Keep rollout batch size reasonable relative to training batch in tiny/toy runs
+            roll_bsz = min(roll_bsz, max(2, active_bsz * active_accum * 4))
+
+            roll_rows = prompt_stream.batch(roll_bsz, device)
+            p_len = min(a.onpolicy_prompt_len, roll_rows.shape[1])
+            p_len = max(4, (p_len // 4) * 4)
+            prompts = roll_rows[:, :p_len]
+            roll_temp = 0.0 if (onpolicy_call_idx % 2 == 0) else 1.0
+            onpolicy_call_idx += 1
+            with autocast_ctx(prompts, amp_dtype):
+                roll_seq, cont_mask = generate_onpolicy_rollouts(
+                    m,
+                    prompts,
+                    gen_len=a.onpolicy_gen_len,
+                    eos_id=tok.eos_token_id,
+                    temperature=roll_temp,
+                )
+            onpolicy_batch = (roll_seq, cont_mask, p_len)
+            onpolicy_w = min(0.5, a.onpolicy_frac * a.onpolicy_every)
+
+        metrics = train_step(
+            m,
+            teacher,
+            opt,
+            gold_batches,
+            layer=boundary_layer,
+            tile_size=a.loss_tile_size,
+            shared_head=shared_head,
+            compile_t1=a.compile_t1,
+            max_grad_norm=a.max_grad_norm,
+            mtp_loss_weight=a.mtp_loss_weight,
+            onpolicy_batch=onpolicy_batch,
+            onpolicy_weight=onpolicy_w,
+            onpolicy_micro_bsz=max(1, active_bsz),
+            amp_dtype=amp_dtype,
+            scaler=scaler,
+        )
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        duration = max(1e-6, time.monotonic() - tick)
+
+        step += 1
+        tokens_seen += step_tokens
+
+        should_eval = (
+            (a.eval_every_steps > 0 and step % a.eval_every_steps == 0)
+            or step == a.total_steps
+            or time.monotonic() >= deadline
+        )
+        if should_eval:
+            opt.zero_grad(set_to_none=True)
+            measured, score = evaluate_windows(
+                m,
+                tok,
+                datasets,
+                output_dir=a.output_dir,
+                tile_size=a.loss_tile_size,
+                step=step,
+                device=device,
+                log_samples=a.log_samples,
+                amp_dtype=amp_dtype,
+            )
+            val_stats.update(measured)
+            last_eval_step = step
+            save_best_and_summary(step, score, force_save=(not datasets))
+
+        record: dict[str, Any] = dict(
+            step=step,
+            total_steps=a.total_steps,
+            stage=2 if in_stage2 else 1,
+            seq_len=active_seq,
+            tokens_seen=tokens_seen,
+            tok_per_sec=step_tokens / duration,
+            elapsed_s=time.monotonic() - start,
+            lr=lrs.get("bridges", 0.0),
+            lr_bridges=lrs.get("bridges", 0.0),
+            lr_decoder=lrs.get("decoder", 0.0),
+            lr_encoder=lrs.get("encoder", 0.0),
+            lr_lora=lrs.get("lora", 0.0),
+            backbone_frozen=backbone_frozen,
+            **metrics,
+            **val_stats,
+        )
+        for k, v in list(record.items()):
+            if isinstance(v, float) and not math.isfinite(v):
+                record[k] = None
+        append_jsonl(a.output_dir / "metrics.jsonl", record)
+        print(json.dumps(record), flush=True)
+
+    # Final eval if needed
+    if last_eval_step != step:
+        opt.zero_grad(set_to_none=True)
+        measured, score = evaluate_windows(
+            m,
+            tok,
+            datasets,
+            output_dir=a.output_dir,
+            tile_size=a.loss_tile_size,
+            step=step,
+            device=device,
+            log_samples=a.log_samples,
+        )
+        val_stats.update(measured)
+        save_best_and_summary(step, score, force_save=True)
+    elif not (a.output_dir / "best_nonembed_bf16.pt").exists():
+        save_best_and_summary(step, best_score, force_save=True)
+
+    # Final exports
+    del opt
+    m.zero_grad(set_to_none=True)
+    export_cfg.save_json(a.output_dir / "recgen_config.json")
+    atomic_save(export_merged_bf16_state_dict(m, strip_embeddings=True), a.output_dir / "final_nonembed_bf16.pt")
+    if a.save_full_weights:
+        atomic_save(export_merged_bf16_state_dict(m, strip_embeddings=False), a.output_dir / "final_full_bf16.pt")
+
+    summary = dict(
+        model_id=a.model_id,
+        step=step,
+        total_steps=a.total_steps,
+        tokens_seen=tokens_seen,
+        best_mean_nll=best_score if math.isfinite(best_score) else None,
+        val_wt2_ppl=val_stats.get("val_wt2_ppl"),
+        val_c4_ppl=val_stats.get("val_c4_ppl"),
+        validation=val_stats,
+        onpolicy_rollout_calls=onpolicy_call_idx,
+        elapsed_s=round(time.monotonic() - start, 3),
+        artifacts=dict(
+            config=str(a.output_dir / "recgen_config.json"),
+            best_nonembed_bf16=str(a.output_dir / "best_nonembed_bf16.pt"),
+            final_nonembed_bf16=str(a.output_dir / "final_nonembed_bf16.pt"),
+            metrics=str(a.output_dir / "metrics.jsonl"),
+        ),
+    )
+    (a.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Fast CPU Toy Smoke Mode (`--dry-run-toy`)
+# ---------------------------------------------------------------------------
+
+
+class _ToyTokenizer:
+    def __init__(self, vocab_size: int = 97, eos_token_id: int = 2) -> None:
+        self.vocab_size = vocab_size
+        self.eos_token_id = eos_token_id
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [((b % (self.vocab_size - 4)) + 3) for b in text.encode("utf-8")]
+
+    def decode(self, ids: Any, skip_special_tokens: bool = True) -> str:
+        arr = ids.tolist() if hasattr(ids, "tolist") else list(ids)
+        return " ".join(str(int(i)) for i in arr)
+
+    def __call__(self, text: str, return_tensors: str = "pt") -> dict[str, torch.Tensor]:
+        ids = self.encode(text)[:16] or [3, 4, 5, 6]
+        return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+
+
+def run_dry_run_toy(a: argparse.Namespace) -> dict[str, Any]:
+    """Self-contained CPU smoke test exercising staged unfreezing, on-policy rollout, eval, and stripped export."""
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    torch.set_num_threads(min(2, os.cpu_count() or 1))
+    torch.manual_seed(a.seed)
+    device = torch.device("cpu")
+
+    vocab_size = 97
+    tok = _ToyTokenizer(vocab_size=vocab_size, eos_token_id=2)
+    teacher = Qwen3ForCausalLM(
+        Qwen3Config(
+            vocab_size=vocab_size,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=4,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            tie_word_embeddings=True,
+        )
+    ).eval().requires_grad_(False)
+
+    # Configure compact toy defaults while honoring explicit user overrides where sensible
+    toy_a = argparse.Namespace(**vars(a))
+    toy_a.model_id = "toy-qwen3"
+    toy_a.num_local_dec_layers = min(a.num_local_dec_layers, 2)
+    if toy_a.early_token_layers >= toy_a.num_local_dec_layers:
+        toy_a.early_token_layers = 0
+    toy_a.total_steps = 4
+    toy_a.batch_size = 2
+    toy_a.seq_len = 32
+    toy_a.corpus_row_len = 64
+    toy_a.loss_tile_size = 16
+    toy_a.freeze_backbone_frac = 0.25  # step 0 frozen -> step 1..2 ramp -> step 3 cosine decay
+    toy_a.unfreeze_ramp_frac = 0.50
+    toy_a.warmup_frac = 0.25
+    toy_a.onpolicy_frac = 0.20 if a.onpolicy_frac == 0.0 else a.onpolicy_frac
+    toy_a.onpolicy_start_frac = 0.50
+    toy_a.onpolicy_prompt_len = 16
+    toy_a.onpolicy_gen_len = 8
+    toy_a.onpolicy_every = 1
+    toy_a.eval_every_steps = 2
+    toy_a.compile_t1 = False
+    toy_a.log_samples = True
+
+    if toy_a.stage2_seq_len > 0:
+        toy_a.stage2_seq_len = 64
+
+    toy_a.output_dir.mkdir(parents=True, exist_ok=True)
+    corpus_path = toy_a.output_dir / "toy_train_64.int32"
+    rng = np.random.default_rng(a.seed)
+    # Disjoint synthetic ranges: train uses [10..59], wt2 val uses [60..75], c4 val uses [76..95]
+    train_mat = rng.integers(10, 60, size=(32, 64), dtype=np.int32)
+    train_mat.astype("<i4").tofile(corpus_path)
+
+    datasets = {
+        "wt2": rng.integers(60, 76, size=(4, 64), dtype=np.int32),
+        "c4": rng.integers(76, 96, size=(4, 64), dtype=np.int32),
+    }
+
+    stream = FlexStream(corpus_path, row_len=64, seq_len=toy_a.seq_len, seed=toy_a.seed)
+    prompt_stream = FlexStream(corpus_path, row_len=64, seq_len=toy_a.seq_len, seed=toy_a.seed + 777)
+
+    model, boundary_layer = convert_student(teacher, toy_a)
+    if toy_a.init_from_ckpt is None or toy_a.recalibrate:
+        cal_x = stream.batch(4, device)
+        calibrate_student(model, teacher, cal_x, boundary_layer)
+
+    summary = run_training(model, teacher, boundary_layer, stream, prompt_stream, tok, datasets, toy_a, device)
+    print(f"[dry-run-toy] PASS: {json.dumps(summary)}", flush=True)
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> None:
+    a = parse_args(argv)
+    if a.dry_run_toy:
+        run_dry_run_toy(a)
+        return
+
+    if a.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(a.device)
+
+    torch.manual_seed(a.seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(a.seed)
+
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(a.model_id)
+
+    # Resolve corpus path
+    if a.local_corpus_file is not None:
+        corpus_path = a.local_corpus_file
+        if not corpus_path.exists():
+            raise FileNotFoundError(f"--local-corpus-file not found: {corpus_path}")
+        row_len = a.corpus_row_len
+        if corpus_path.stat().st_size % (4 * row_len) != 0:
+            if corpus_path.stat().st_size % (4 * 512) == 0:
+                row_len = 512
+            elif corpus_path.stat().st_size % (4 * 2048) == 0:
+                row_len = 2048
+            else:
+                raise ValueError(f"Cannot infer row length for {corpus_path}")
+        heldout_hashes = collect_heldout_512_hashes(
+            [a.wiki_valid, a.wiki_test, a.c4_val, a.c4_test], tok, sub_len=512
+        )
+        overlaps = check_corpus_disjointness(corpus_path, row_len, heldout_hashes, sub_len=512)
+        if overlaps > 0:
+            raise ValueError(f"Local corpus {corpus_path} has {overlaps} rows overlapping held-out windows")
+    else:
+        corpus_dir = a.build_corpus_dir or (a.output_dir / "corpus")
+        row_len = a.corpus_row_len
+        corpus_path = build_or_reuse_colab_corpus(
+            corpus_dir=corpus_dir,
+            tok=tok,
+            model_id=a.model_id,
+            target_tokens=a.target_tokens,
+            row_len=row_len,
+            seed=a.seed,
+            mix_weights=dict(web=a.mix_web, chat=a.mix_chat, code=a.mix_code, math=a.mix_math),
+            include_wikitext2=a.include_wikitext2_train,
+            wiki_train_path=a.wiki_train,
+            heldout_paths=[a.wiki_valid, a.wiki_test, a.c4_val, a.c4_test],
+        )
+
+    if a.stage2_seq_len > row_len:
+        raise ValueError(f"--stage2-seq-len ({a.stage2_seq_len}) exceeds corpus row length ({row_len})")
+
+    datasets = load_eval_datasets(a, tok, corpus_path, row_len)
+    stream = FlexStream(corpus_path, row_len=row_len, seq_len=a.seq_len, seed=a.seed)
+    prompt_stream = (
+        FlexStream(corpus_path, row_len=row_len, seq_len=a.seq_len, seed=a.seed + 777)
+        if a.onpolicy_frac > 0.0
+        else None
+    )
+
+    teacher_dtype = resolve_amp_dtype(device, a.amp_dtype)
+    print(f"[env] device={device}, amp_dtype={teacher_dtype}", flush=True)
+    teacher = load_hf_causal_lm(a.model_id, dtype=teacher_dtype).to(device).eval().requires_grad_(False)
+
+    model, boundary_layer = convert_student(teacher, a)
+    if a.init_from_ckpt is None or a.recalibrate:
+        cal_bsz = min(8, len(stream.data))
+        cal_x = stream.batch(cal_bsz, device)
+        calibrate_student(model, teacher, cal_x, boundary_layer, amp_dtype=teacher_dtype)
+
+    run_training(model, teacher, boundary_layer, stream, prompt_stream, tok, datasets, a, device)
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+
+if __name__ == "__main__":
+    main()

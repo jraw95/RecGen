@@ -12,6 +12,13 @@ Distillation matches student and teacher states at causal chunk boundaries. Dire
 
 The paired evaluation harness scores models on identical continuations and estimates uncertainty in excess negative log-likelihood. Fork tests probe whether changing generated tokens affects subsequent predictions.
 
+## Recent Architecture & Runtime Advances
+
+- **Flattened in-block offset slope (`off3/off0` `1.47× → 1.06×`):** Combining 1-token decoder overlap (`decoder_overlap_tokens=1`), early-2 token contextualization (`early_token_layers=2`), a SwiGLU residual `TokenEmbeddingAdapter`, and Multi-Tap encoder prefix extraction (`encoder_tap_layers` + `MultiTapContextConverter`, `R=4`) eliminates the late-offset quality drop across 4-token blocks while preserving strict causality and exact parallel/streaming parity.
+- **Hybrid Sliding-Window + Global KV (`2G+18SW`, `W=32`):** Mixed full-attention and sliding-window coarse encoder layers (`sliding_window`, `global_layer_indices`) with O(W) `LayerKVCache` exact RoPE and chunked 512-block prefill deliver `35.7×–55.0×` KV compression and `26.4×` Peak-VRAM kTPM (`DE_2048_256_B32`) on NVIDIA L4 (`scripts/bench_pareto.py`).
+- **Lossless In-Block Speculative Decoding (`MTP-3`, `KL = 0.0`):** `RecGenMTPDrafter` paired with exact Leviathan rejection sampling (`decode_meta_block_recgen_mtp`) accelerates in-block decoding with zero distribution drift, supported by tiled `compute_mtp_losses` and EAGLE-style post-hoc self-distillation (`scripts/train_mtp_posthoc.py`).
+- **Colab training & Needle-in-a-Haystack evaluation:** End-to-end training, checkpoint evaluation, and long-context Needle-in-a-Haystack scripts live under `scripts/colab/` (`train_qwen3_colab.py`, `eval_ckpt_colab.py`, `eval_needle.py`), alongside greedy loop diagnostics (`scripts/eval_repetition_loops.py`) and research notes ([`docs/research/astra6_architecture_quality.md`](docs/research/astra6_architecture_quality.md)).
+
 ## Quickstart
 
 From the repository root, install the package in a Python 3.10+ environment and run the synthetic CPU tests. These exercise conversion, distillation, causality and cache equivalence without downloading a checkpoint.

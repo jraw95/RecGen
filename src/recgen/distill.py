@@ -233,11 +233,15 @@ def compute_boundary_matching_loss(
     Combines directional cosine distance with log-RMS amplitude alignment so both subspace
     direction and residual magnitude match the transplanted decoder's pretrained input distribution.
     """
-    n_blk = min(student_top_state.shape[1], teacher_boundary.shape[1])
-    if n_blk == 0:
+    if student_top_state.shape != teacher_boundary.shape:
+        raise ValueError(
+            f"Boundary matching shape mismatch: student_top_state={tuple(student_top_state.shape)} "
+            f"vs teacher_boundary={tuple(teacher_boundary.shape)}"
+        )
+    if student_top_state.shape[1] == 0:
         return student_top_state[:, :0, :].sum().float()
-    s = student_top_state[:, :n_blk, :]
-    t = teacher_boundary[:, :n_blk, :].detach()
+    s = student_top_state
+    t = teacher_boundary.detach()
     cos_loss = cosine_distance_loss(s, t)
     if log_rms_weight > 0.0:
         s_rms = s.float().pow(2).mean(dim=-1).add(1e-8).sqrt()
@@ -575,9 +579,16 @@ class RecGenDistillationTrainer:
 
         try:
             if isinstance(self.teacher, VanillaCausalLM):
-                out = self.teacher(input_ids, use_cache=False, return_hidden_states=(need_final_hidden or (need_logits and self.config.use_tiled_loss)))
-                t_logits = out["logits"] if (need_logits and not self.config.use_tiled_loss) else None
-                t_hiddens = out["hidden_states"] if (need_final_hidden or (need_logits and self.config.use_tiled_loss)) else None
+                want_logits = need_logits and (not self.config.use_tiled_loss)
+                want_hiddens = need_final_hidden or (need_logits and self.config.use_tiled_loss)
+                out = self.teacher(
+                    input_ids,
+                    use_cache=False,
+                    return_hidden_states=want_hiddens,
+                    return_logits=want_logits,
+                )
+                t_logits = out["logits"] if want_logits else None
+                t_hiddens = out["hidden_states"] if want_hiddens else None
             else:
                 inner = getattr(self.teacher, "model", self.teacher)
                 if hasattr(inner, "language_model"):
@@ -660,10 +671,39 @@ class RecGenDistillationTrainer:
         saved_cfg = payload.get("recgen_config")
         if saved_cfg is not None:
             cur_cfg = self.student.config.to_dict()
-            for key in ("vocab_size", "chunk_sizes", "encoder_embed_dim", "decoder_embed_dim", "backbone_mode"):
+            # Astra-8 P1 #6: validate full model architecture semantics (allow only source_model_name difference).
+            for key in cur_cfg:
+                if key == "source_model_name":
+                    continue
                 if saved_cfg.get(key) != cur_cfg.get(key):
                     raise ValueError(
-                        f"Checkpoint config mismatch on '{key}': saved={saved_cfg.get(key)} vs current={cur_cfg.get(key)}"
+                        f"Checkpoint recgen_config mismatch on '{key}': saved={saved_cfg.get(key)!r} vs current={cur_cfg.get(key)!r}"
+                    )
+
+        saved_distill = payload.get("distill_config")
+        if saved_distill is not None:
+            cur_distill = asdict(self.config)
+            semantic_keys = (
+                "ce_weight",
+                "kl_weight",
+                "kl_temperature",
+                "hidden_weight",
+                "boundary_weight",
+                "boundary_log_rms_weight",
+                "boundary_layer_idx",
+                "recursive_weight",
+                "recgen_prefix_blocks",
+                "detach_recgen_state",
+                "use_cached_teacher",
+                "precision",
+                "stage1_frac",
+                "stage2_frac",
+                "stage3_frac",
+            )
+            for key in semantic_keys:
+                if key in saved_distill and saved_distill.get(key) != cur_distill.get(key):
+                    raise ValueError(
+                        f"Checkpoint distill_config mismatch on '{key}': saved={saved_distill.get(key)!r} vs current={cur_distill.get(key)!r}"
                     )
 
         saved_pg_names = payload.get("param_group_names")
@@ -705,6 +745,32 @@ class RecGenDistillationTrainer:
 
         if is_cached:
             c_batch = batch.to(self.device)
+            if c_batch.temperature is not None and cfg.kl_weight > 0.0:
+                if not math.isclose(float(c_batch.temperature), float(cfg.kl_temperature), rel_tol=1e-6, abs_tol=1e-6):
+                    raise ValueError(
+                        f"Cached KD temperature mismatch: cache={c_batch.temperature} vs DistillConfig.kl_temperature={cfg.kl_temperature}"
+                    )
+            if c_batch.vocab_size is not None and int(c_batch.vocab_size) != int(self.student.config.vocab_size):
+                raise ValueError(
+                    f"Cached batch vocab_size ({c_batch.vocab_size}) != student vocab_size ({self.student.config.vocab_size})"
+                )
+            if c_batch.meta_block_size is not None and int(c_batch.meta_block_size) != int(self.student.meta_block_size):
+                raise ValueError(
+                    f"Cached batch meta_block_size ({c_batch.meta_block_size}) != student meta_block_size ({self.student.meta_block_size})"
+                )
+            if need_boundary:
+                if c_batch.boundary_hiddens is None:
+                    raise ValueError(
+                        "boundary_weight > 0 requires cached boundary_hiddens, but cache batch has None."
+                    )
+                if (
+                    cfg.boundary_layer_idx is not None
+                    and c_batch.boundary_layer_idx is not None
+                    and int(c_batch.boundary_layer_idx) != int(cfg.boundary_layer_idx)
+                ):
+                    raise ValueError(
+                        f"Cached boundary_layer_idx ({c_batch.boundary_layer_idx}) != DistillConfig.boundary_layer_idx ({cfg.boundary_layer_idx})"
+                    )
             input_ids = c_batch.input_ids
             labels = c_batch.labels if c_batch.labels is not None else input_ids
             t_boundary = c_batch.boundary_hiddens
@@ -754,6 +820,15 @@ class RecGenDistillationTrainer:
                     student_boundary=s_out.encoder_top_state,
                     teacher_boundary=t_boundary,
                 )
+                losses["token_loss"] = (
+                    cfg.ce_weight * losses["ce_loss"]
+                    + cfg.kl_weight * losses["kl_loss"]
+                    + cfg.hidden_weight * losses["hidden_loss"]
+                )
+                losses["seq_loss"] = (
+                    cfg.boundary_weight * losses["boundary_loss"]
+                    + cfg.recursive_weight * losses["recursive_loss"]
+                )
             else:
                 shifted_targets = labels[:, 1:]
                 valid_mask = shifted_targets != -100
@@ -771,9 +846,12 @@ class RecGenDistillationTrainer:
 
                 if valid_count == 0 or input_ids.shape[1] <= 1:
                     zero_g = s_out.token_hiddens[:, :0, :].sum().float()
+                    seq_loss = cfg.recursive_weight * rec_loss + cfg.boundary_weight * bnd_loss
                     losses = {
-                        "total_loss": zero_g + cfg.recursive_weight * rec_loss + cfg.boundary_weight * bnd_loss,
-                        "ce_loss": zero_g,
+                        "total_loss": zero_g + seq_loss,
+                        "token_loss": zero_g,
+                        "seq_loss": seq_loss,
+                        "ce_loss": zero_g.detach(),
                         "kl_loss": torch.zeros((), device=self.device, dtype=torch.float32),
                         "hidden_loss": torch.zeros((), device=self.device, dtype=torch.float32),
                         "boundary_loss": bnd_loss,
@@ -826,14 +904,13 @@ class RecGenDistillationTrainer:
                         else:
                             hid_loss = torch.zeros((), device=self.device, dtype=torch.float32)
 
-                    total = (
-                        ce_kl_comb
-                        + cfg.hidden_weight * hid_loss
-                        + cfg.boundary_weight * bnd_loss
-                        + cfg.recursive_weight * rec_loss
-                    )
+                    token_loss = ce_kl_comb + cfg.hidden_weight * hid_loss
+                    seq_loss = cfg.boundary_weight * bnd_loss + cfg.recursive_weight * rec_loss
+                    total = token_loss + seq_loss
                     losses = {
                         "total_loss": total,
+                        "token_loss": token_loss,
+                        "seq_loss": seq_loss,
                         "ce_loss": ce_val,
                         "kl_loss": kl_val,
                         "hidden_loss": hid_loss,
@@ -870,22 +947,36 @@ class RecGenDistillationTrainer:
                 for k in metric_keys
             }
             inv_accum = 1.0 / float(self.config.grad_accum_steps)
+            # Astra-8 P1 #10: fetch accumulation group first to weight token-mean losses by valid token counts.
+            micro_batches = [next(batch_iter) for _ in range(self.config.grad_accum_steps)]
+            valid_counts: list[int] = []
+            for mb in micro_batches:
+                if isinstance(mb, CachedTeacherBatch):
+                    lbl = mb.labels if mb.labels is not None else mb.input_ids
+                else:
+                    lbl = mb
+                valid_counts.append(int((lbl[:, 1:] != -100).sum().item()))
+            total_valid_tokens = sum(valid_counts)
 
-            for _ in range(self.config.grad_accum_steps):
-                batch = next(batch_iter)
-                losses = self._compute_microbatch_losses(batch, recgen_prob=recgen_prob)
-                total_loss = losses["total_loss"]
-                if not torch.isfinite(total_loss).all():
+            for mb, v_cnt in zip(micro_batches, valid_counts):
+                losses = self._compute_microbatch_losses(mb, recgen_prob=recgen_prob)
+                tok_weight = (float(v_cnt) / float(total_valid_tokens)) if total_valid_tokens > 0 else 0.0
+                weighted_loss = losses["token_loss"] * tok_weight + losses["seq_loss"] * inv_accum
+                if not torch.isfinite(weighted_loss).all():
                     raise RuntimeError(
-                        f"Non-finite total_loss ({total_loss.detach().item()}) at step {self.global_step + 1}. "
+                        f"Non-finite total_loss ({weighted_loss.detach().item()}) at step {self.global_step + 1}. "
                         "Aborting before backward to protect optimizer state and checkpoints."
                     )
-                scaled = total_loss * inv_accum
-                scaled.backward()
+                weighted_loss.backward()
 
-                for k in metric_keys:
-                    accum_device[k].add_(losses[k].detach().float(), alpha=inv_accum)
-                del losses, total_loss, scaled, batch
+                accum_device["total_loss"].add_(weighted_loss.detach().float())
+                accum_device["ce_loss"].add_(losses["ce_loss"].detach().float(), alpha=tok_weight)
+                accum_device["kl_loss"].add_(losses["kl_loss"].detach().float(), alpha=tok_weight)
+                accum_device["hidden_loss"].add_(losses["hidden_loss"].detach().float(), alpha=tok_weight)
+                accum_device["boundary_loss"].add_(losses["boundary_loss"].detach().float(), alpha=inv_accum)
+                accum_device["recursive_loss"].add_(losses["recursive_loss"].detach().float(), alpha=inv_accum)
+                del losses, weighted_loss, mb
+            del micro_batches
 
             active_params = [p for p in self.student.parameters() if p.requires_grad and p.grad is not None]
             if active_params:

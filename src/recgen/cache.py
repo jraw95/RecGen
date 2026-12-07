@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 import torch
 
+from recgen.config import TransformerBlockConfig
+
 
 def _unique_tensors_nbytes(obj: Any) -> int:
     """Count logical bytes across tensors in an HF cache object without double-counting aliases."""
@@ -73,16 +75,24 @@ class LayerKVCache:
 
     k: torch.Tensor | None = None
     v: torch.Tensor | None = None
+    window_size: int | None = None
+    _total_seen: int = field(default=0, init=False)
     _k_buf: torch.Tensor | None = field(default=None, init=False, repr=False)
     _v_buf: torch.Tensor | None = field(default=None, init=False, repr=False)
     _len: int = field(default=0, init=False)
     _mode: Literal["empty", "functional", "static"] = field(default="empty", init=False)
 
     def __post_init__(self) -> None:
+        if self.window_size is not None and (type(self.window_size) is not int or self.window_size < 1):
+            raise ValueError("window_size must be a positive integer")
         if (self.k is None) != (self.v is None):
             raise ValueError("LayerKVCache requires both k and v to be None or both Tensors.")
         if self.k is not None and self.v is not None:
             self._validate_pair(self.k, self.v)
+            self._total_seen = int(self.k.shape[2])
+            if self.window_size is not None and self._total_seen > self.window_size:
+                self.k = self.k[:, :, -self.window_size:].clone()
+                self.v = self.v[:, :, -self.window_size:].clone()
             self._len = int(self.k.shape[2])
             self._mode = "functional"
 
@@ -118,6 +128,10 @@ class LayerKVCache:
 
     @property
     def seq_len(self) -> int:
+        return self._total_seen
+
+    @property
+    def cached_len(self) -> int:
         return self._len
 
     def update(self, new_k: torch.Tensor, new_v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -126,6 +140,21 @@ class LayerKVCache:
         s = int(new_k.shape[2])
 
         use_functional = torch.is_grad_enabled() or new_k.requires_grad or new_v.requires_grad
+        self._total_seen += s
+        if self.window_size is not None and self._len + s > self.window_size:
+            # Materialize only the retained suffix. A slice of a long prefill would
+            # otherwise pin the entire input storage, even with cached_len == W.
+            keep = max(0, self.window_size - s)
+            if keep:
+                new_k = torch.cat((self.k[:, :, -keep:], new_k), dim=2)
+                new_v = torch.cat((self.v[:, :, -keep:], new_v), dim=2)
+            else:
+                new_k = new_k[:, :, -self.window_size:]
+                new_v = new_v[:, :, -self.window_size:]
+                if use_functional:
+                    new_k, new_v = new_k.clone(), new_v.clone()
+            self._len = 0
+            s = new_k.shape[2]
         if use_functional:
             # Autograd-safe functional path (also covers trainable Q with frozen K/V).
             if self.k is None or self._len == 0:
@@ -152,6 +181,8 @@ class LayerKVCache:
                 bsz, n_kv, _, head_dim = new_k.shape
                 old_cap = 0 if self._k_buf is None else int(self._k_buf.shape[2])
                 new_cap = max(needed, old_cap * 2, s + 64 if s >= 16 else s + 8)
+                if self.window_size is not None:
+                    new_cap = min(new_cap, self.window_size)
                 new_k_buf = torch.empty(
                     (bsz, n_kv, new_cap, head_dim), dtype=new_k.dtype, device=new_k.device
                 )
@@ -191,12 +222,30 @@ class LayerKVCache:
             )
         return self.nbytes()
 
+    def _validate_truncate(self, new_len: int) -> None:
+        if not 0 <= new_len <= self.seq_len:
+            raise ValueError(f"Cannot truncate cache of length {self.seq_len} to {new_len}")
+        if 0 < new_len < self.seq_len and self.cached_len < self.seq_len:
+            raise ValueError("Cannot roll back a sliding window after its previous keys were evicted")
+
+    def truncate(self, new_len: int) -> None:
+        self._validate_truncate(new_len)
+        if new_len == self.seq_len:
+            return
+        if new_len == 0:
+            self.reset()
+            return
+        self.k = self.k[:, :, :new_len]
+        self.v = self.v[:, :, :new_len]
+        self._len = self._total_seen = new_len
+
     def reset(self) -> None:
         self.k = None
         self.v = None
         self._k_buf = None
         self._v_buf = None
         self._len = 0
+        self._total_seen = 0
         self._mode = "empty"
 
 
@@ -209,6 +258,16 @@ class StackKVCache:
     @classmethod
     def empty(cls, num_layers: int) -> "StackKVCache":
         return cls(layers=[LayerKVCache() for _ in range(num_layers)])
+
+    @classmethod
+    def empty_from_config(cls, cfg: TransformerBlockConfig) -> "StackKVCache":
+        return cls([LayerKVCache(window_size=cfg.window_for_layer(i)) for i in range(cfg.num_layers)])
+
+    def truncate(self, new_len: int) -> None:
+        for layer in self.layers:
+            layer._validate_truncate(new_len)
+        for layer in self.layers:
+            layer.truncate(new_len)
 
     @property
     def seq_len(self) -> int:
@@ -346,7 +405,7 @@ class RecGenKVCache:
         return self.global_kv_bytes() + self.active_local_bytes
 
     def peak_total_kv_bytes(self) -> int:
-        return self.peak_global_bytes + self.peak_local_bytes
+        return self.peak_simultaneous_bytes
 
     def bytes_per_token(self, total_tokens: int) -> float:
         if total_tokens <= 0:

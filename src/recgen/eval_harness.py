@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from typing import Any, Literal
 
@@ -16,7 +17,27 @@ from recgen.model import RecGenModel, VanillaCausalLM
 
 def _token_ids_sha256(token_ids: torch.Tensor) -> str:
     arr = token_ids.detach().cpu().to(torch.int32).contiguous().numpy()
-    return hashlib.sha256(arr.tobytes()).hexdigest()
+    return hashlib.sha256(arr.astype("<i4", copy=False).tobytes()).hexdigest()
+
+
+def compute_target_alignment_sha256(
+    corpus_sha256: str,
+    input_shape: list[int] | tuple[int, ...],
+    window_size: int,
+    prefix_tokens: int,
+    target_intervals: list[list[int]] | list[tuple[int, int]],
+) -> str:
+    """Canonical fingerprint of the exact scored target positions across all windows."""
+    payload = {
+        "corpus_sha256": str(corpus_sha256),
+        "input_shape": [int(x) for x in input_shape],
+        "window_size": int(window_size),
+        "prefix_tokens": int(prefix_tokens),
+        "eval_start": max(1, int(prefix_tokens)),
+        "target_intervals": [[int(a), int(b)] for a, b in target_intervals],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 @torch.no_grad()
@@ -61,10 +82,13 @@ def evaluate_paired_perplexity(
     total_count = 0
     window_nlls: list[float] = []
     window_counts: list[int] = []
+    window_starts: list[int] = []
+    target_intervals: list[list[int]] = []
     seq_len = int(token_ids.shape[1])
 
     for start in range(0, seq_len - 1, window_size):
-        chunk = token_ids[:, start : min(seq_len, start + window_size)]
+        end = min(seq_len, start + window_size)
+        chunk = token_ids[:, start:end]
         if chunk.shape[1] <= eval_start:
             continue
 
@@ -107,6 +131,8 @@ def evaluate_paired_perplexity(
         total_count += cnt
         window_nlls.append(nll)
         window_counts.append(cnt)
+        window_starts.append(int(start))
+        target_intervals.append([int(start + eval_start), int(end)])
 
     if total_count == 0:
         raise ValueError(
@@ -114,6 +140,14 @@ def evaluate_paired_perplexity(
         )
 
     mean_nll = total_nll / float(total_count)
+    corpus_sha = _token_ids_sha256(token_ids)
+    alignment_sha = compute_target_alignment_sha256(
+        corpus_sha256=corpus_sha,
+        input_shape=list(token_ids.shape),
+        window_size=int(window_size),
+        prefix_tokens=int(prefix_tokens),
+        target_intervals=target_intervals,
+    )
     return {
         "mode": mode,
         "ppl": math.exp(mean_nll),
@@ -121,9 +155,13 @@ def evaluate_paired_perplexity(
         "total_nll": total_nll,
         "token_count": total_count,
         "num_windows": len(window_counts),
+        "input_shape": list(token_ids.shape),
         "window_size": int(window_size),
         "prefix_tokens": int(prefix_tokens),
-        "corpus_sha256": _token_ids_sha256(token_ids),
+        "corpus_sha256": corpus_sha,
+        "window_starts": window_starts,
+        "target_intervals": target_intervals,
+        "target_alignment_sha256": alignment_sha,
         "window_nlls": window_nlls,
         "window_counts": window_counts,
     }
@@ -140,6 +178,23 @@ def bootstrap_paired_excess_nll(
         raise ValueError("Cannot pair evaluations from different token slices (corpus_sha256 mismatch).")
     if student_eval["window_counts"] != stock_eval["window_counts"]:
         raise ValueError("Cannot pair evaluations with mismatched window counts.")
+    s_align = student_eval.get("target_alignment_sha256")
+    t_align = stock_eval.get("target_alignment_sha256")
+    if s_align is None or t_align is None:
+        raise ValueError(
+            "Both evaluations must supply 'target_alignment_sha256' to guarantee identical scored target positions."
+        )
+    if s_align != t_align:
+        raise ValueError(
+            "Cannot pair evaluations with mismatched scored target positions "
+            f"(target_alignment_sha256: student={s_align[:12]} vs stock={t_align[:12]})."
+        )
+    for key in ("window_size", "prefix_tokens", "input_shape"):
+        if key in student_eval and key in stock_eval and student_eval[key] != stock_eval[key]:
+            raise ValueError(
+                f"Cannot pair evaluations with mismatched '{key}': "
+                f"student={student_eval[key]} vs stock={stock_eval[key]}"
+            )
 
     s_nll = np.asarray(student_eval["window_nlls"], dtype=np.float64)
     t_nll = np.asarray(stock_eval["window_nlls"], dtype=np.float64)

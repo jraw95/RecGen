@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import fnmatch
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -57,9 +57,22 @@ class ConversionSpec:
     use_token_feedback: bool = False
     grounded_l1_recgen: bool = False
     boundary_biased_chunker: bool = False
+    token_adapter_type: Literal["linear", "swiglu_residual"] = "linear"
+    token_adapter_hidden_dim: int | None = None
+    decoder_overlap_tokens: int = 0
+    early_token_layers: int = 0
     unfreeze_top_norm: bool = True
     clone_hybrid_backbone: bool = True
     moe_freeze_policy: MoEFreezePolicy = field(default_factory=MoEFreezePolicy)
+
+    encoder_tap_layers: tuple[int, ...] = ()
+    encoder_sliding_window: int | None = None
+    encoder_global_layers: tuple[int, ...] = ()
+    mtp_draft_steps: int = 0
+    mtp_hidden_dim: int | None = None
+
+    def configure_top_encoder(self, cfg: TransformerBlockConfig) -> TransformerBlockConfig:
+        return replace(cfg, sliding_window=self.encoder_sliding_window, global_layer_indices=self.encoder_global_layers)
 
     def resolve_prefix_lengths(self) -> tuple[int, ...]:
         if self.converter_prefix_lengths is not None:
@@ -305,6 +318,16 @@ def convert_from_toy_transformer(
     spec = spec or ConversionSpec()
     src_cfg = teacher.block_cfg
     enc_counts, dec_counts = spec.resolve_layer_split(src_cfg.num_layers)
+    early_k = int(spec.early_token_layers)
+    if early_k < 0:
+        raise ValueError(f"early_token_layers must be >= 0, got {early_k}")
+    if early_k >= dec_counts[0]:
+        raise ValueError(
+            f"early_token_layers ({early_k}) must be < decoder_layers[0] ({dec_counts[0]}) so deep decoder has >= 1 layer."
+        )
+    if early_k > src_cfg.num_layers:
+        raise ValueError(f"early_token_layers ({early_k}) exceeds source num_layers ({src_cfg.num_layers}).")
+    deep_dec_counts = (dec_counts[0] - early_k, *dec_counts[1:])
     prefix_lengths = spec.resolve_prefix_lengths()
     L = len(spec.chunk_sizes)
 
@@ -337,12 +360,12 @@ def convert_from_toy_transformer(
             rms_norm_eps=src_cfg.rms_norm_eps,
             rope_theta=src_cfg.rope_theta,
             partial_rotary_factor=src_cfg.partial_rotary_factor,
-            max_position_embeddings=max(256, prefix_lengths[i] + spec.chunk_sizes[i] + 16),
+            max_position_embeddings=max(256, prefix_lengths[i] + spec.decoder_overlap_tokens + spec.chunk_sizes[i] + 16),
             attention_bias=src_cfg.attention_bias,
             qk_norm=src_cfg.qk_norm,
             mlp_bias=src_cfg.mlp_bias,
         )
-        for i, n_l in enumerate(dec_counts)
+        for i, n_l in enumerate(deep_dec_counts)
     )
 
     p_cfg = RecGenConfig(
@@ -352,11 +375,18 @@ def convert_from_toy_transformer(
         chunker_types=tuple("linear" for _ in range(L)),
         encoder_embed_dim=src_cfg.hidden_size,
         decoder_embed_dim=src_cfg.hidden_size,
-        encoders=enc_cfgs,
+        encoders=(*enc_cfgs[:-1], spec.configure_top_encoder(enc_cfgs[-1])),
+        encoder_tap_layers=spec.encoder_tap_layers,
+        mtp_draft_steps=spec.mtp_draft_steps,
+        mtp_hidden_dim=spec.mtp_hidden_dim,
         decoders=dec_cfgs,
         tie_word_embeddings=teacher.tie_word_embeddings,
         tie_encoder_decoder_embeddings=True,
         use_token_adapter=True,
+        token_adapter_type=spec.token_adapter_type,
+        token_adapter_hidden_dim=spec.token_adapter_hidden_dim,
+        decoder_overlap_tokens=spec.decoder_overlap_tokens,
+        early_token_layers=early_k,
         use_token_feedback=spec.use_token_feedback,
         grounded_l1_recgen=spec.grounded_l1_recgen,
         recursive_loss_weight=spec.recursive_loss_weight,
@@ -371,6 +401,9 @@ def convert_from_toy_transformer(
     )
 
     layer_mapping = _compute_layer_assignments(src_cfg.num_layers, enc_counts, dec_counts)
+    if early_k > 0:
+        layer_mapping["early_dec_1"] = list(range(early_k))
+        layer_mapping["dec_1"] = layer_mapping["dec_1"][early_k:]
 
     with torch.no_grad():
         recgen.dec_embed.weight.copy_(teacher.embed_tokens.weight)
@@ -387,6 +420,10 @@ def convert_from_toy_transformer(
             dec_stack: CausalTransformerStack = recgen.decoders[lvl_idx]  # type: ignore[assignment]
             for dst_i, src_i in enumerate(layer_mapping[f"dec_{lvl_idx + 1}"]):
                 _copy_native_block(dec_stack.layers[dst_i], teacher.model.layers[src_i])
+
+        if early_k > 0 and recgen.early_token_decoder is not None:
+            for dst_i, src_i in enumerate(layer_mapping["early_dec_1"]):
+                _copy_native_block(recgen.early_token_decoder.layers[dst_i], teacher.model.layers[src_i])
 
     recgen.init_bridges_manifold_preserving(boundary_biased=spec.boundary_biased_chunker)
     lora_wrapped, moe_frozen = apply_freeze_and_lora(recgen, spec)
@@ -613,6 +650,16 @@ def convert_from_hf_causal_lm(
     enc_counts, dec_counts = spec.resolve_layer_split(num_layers)
     if is_hybrid:
         enc_counts = (*enc_counts[:-1], num_layers)
+    early_k = int(spec.early_token_layers)
+    if early_k < 0:
+        raise ValueError(f"early_token_layers must be >= 0, got {early_k}")
+    if early_k >= dec_counts[0]:
+        raise ValueError(
+            f"early_token_layers ({early_k}) must be < decoder_layers[0] ({dec_counts[0]}) so deep decoder has >= 1 layer."
+        )
+    if early_k > num_layers:
+        raise ValueError(f"early_token_layers ({early_k}) exceeds source num_layers ({num_layers}).")
+    deep_dec_counts = (dec_counts[0] - early_k, *dec_counts[1:])
     prefix_lengths = spec.resolve_prefix_lengths()
     L = len(spec.chunk_sizes)
 
@@ -637,8 +684,8 @@ def convert_from_hf_causal_lm(
 
     enc_cfgs = tuple(_make_blk_cfg(n_l, max_pos) for n_l in enc_counts)
     dec_cfgs = tuple(
-        _make_blk_cfg(n_l, max(256, prefix_lengths[i] + spec.chunk_sizes[i] + 16))
-        for i, n_l in enumerate(dec_counts)
+        _make_blk_cfg(n_l, max(256, prefix_lengths[i] + spec.decoder_overlap_tokens + spec.chunk_sizes[i] + 16))
+        for i, n_l in enumerate(deep_dec_counts)
     )
 
     p_cfg = RecGenConfig(
@@ -648,11 +695,18 @@ def convert_from_hf_causal_lm(
         chunker_types=tuple("linear" for _ in range(L)),
         encoder_embed_dim=hidden_size,
         decoder_embed_dim=hidden_size,
-        encoders=enc_cfgs,
+        encoders=(*enc_cfgs[:-1], spec.configure_top_encoder(enc_cfgs[-1])),
+        encoder_tap_layers=spec.encoder_tap_layers,
+        mtp_draft_steps=spec.mtp_draft_steps,
+        mtp_hidden_dim=spec.mtp_hidden_dim,
         decoders=dec_cfgs,
         tie_word_embeddings=tie_emb,
         tie_encoder_decoder_embeddings=True,
         use_token_adapter=True,
+        token_adapter_type=spec.token_adapter_type,
+        token_adapter_hidden_dim=spec.token_adapter_hidden_dim,
+        decoder_overlap_tokens=spec.decoder_overlap_tokens,
+        early_token_layers=early_k,
         use_token_feedback=spec.use_token_feedback,
         grounded_l1_recgen=spec.grounded_l1_recgen,
         recursive_loss_weight=spec.recursive_loss_weight,
@@ -682,6 +736,9 @@ def convert_from_hf_causal_lm(
             layer_mapping[f"dec_{i + 1}"] = []
     else:
         layer_mapping = _compute_layer_assignments(num_layers, enc_counts, dec_counts)
+        if early_k > 0:
+            layer_mapping["early_dec_1"] = list(range(early_k))
+            layer_mapping["dec_1"] = layer_mapping["dec_1"][early_k:]
 
     with torch.no_grad():
         recgen.dec_embed.weight.copy_(inner.embed_tokens.weight)
@@ -699,6 +756,10 @@ def convert_from_hf_causal_lm(
                 dec_stack: CausalTransformerStack = recgen.decoders[lvl_idx]  # type: ignore[assignment]
                 for dst_i, src_i in enumerate(layer_mapping[f"dec_{lvl_idx + 1}"]):
                     _copy_hf_decoder_layer(dec_stack.layers[dst_i], inner.layers[src_i])
+
+            if early_k > 0 and recgen.early_token_decoder is not None:
+                for dst_i, src_i in enumerate(layer_mapping["early_dec_1"]):
+                    _copy_hf_decoder_layer(recgen.early_token_decoder.layers[dst_i], inner.layers[src_i])
 
     recgen.init_bridges_manifold_preserving(boundary_biased=spec.boundary_biased_chunker)
     lora_wrapped, moe_frozen = apply_freeze_and_lora(recgen, spec)

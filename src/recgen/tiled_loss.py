@@ -1,15 +1,99 @@
 """Memory-efficient tiled linear Cross-Entropy + Top-K/Tail Bucket & Dense KD losses.
 
 Avoids materializing full (N, V) FP32 vocabulary tensors (296 MiB/array at N=511, V=151,936;
-7.58 GiB/array at N=8190, V=248,320). Processes `tile_size` positions at a time (18.5 MiB peak
-at tile=32, V=151,936) and computes exact analytic gradients in the same pass, saving only
-the (N, D) hidden gradient tensor (~2 MiB) for autograd backward.
+7.58 GiB/array at N=8190, V=248,320). Processes `tile_size` positions at a time and computes
+exact analytic gradients in the same pass, saving only the (N, D) hidden gradient tensor for
+autograd backward.
+
+Includes:
+  - Numerically centered FP32 log-softmax for both student and teacher (safe for arbitrary offsets).
+  - Positive-support KL masking (safe for zero teacher probabilities / -inf teacher logits).
+  - Safe mixed-tail backward in bucket KD (no inf * 0 NaN poisoning).
+  - Compiled T=1 dense CE+KL / KL-only fusion + joint-head projection for frozen identical heads.
 """
 
 from __future__ import annotations
 
+import math
+from typing import Callable
+
 import torch
 import torch.nn.functional as F
+
+
+def _dense_t1_ce_kl_eager(
+    z: torch.Tensor,
+    t_z: torch.Tensor,
+    target: torch.Tensor,
+    ce_w: torch.Tensor,
+    kl_w: torch.Tensor,
+    inv_n: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    zf = z.float()
+    zf = zf - zf.amax(dim=-1, keepdim=True)
+    log_q = F.log_softmax(zf, dim=-1)
+
+    tzf = t_z.float()
+    t_max = tzf.amax(dim=-1, keepdim=True)
+    tzf = tzf - torch.where(torch.isfinite(t_max), t_max, torch.zeros_like(t_max))
+    log_p = F.log_softmax(tzf, dim=-1)
+    p = log_p.exp()
+
+    idx = target.unsqueeze(1)
+    ce = -log_q.gather(1, idx).sum()
+    kl = torch.where(p > 0.0, p * (log_p - log_q), torch.zeros_like(p)).sum()
+    q = log_q.exp()
+    dz = (ce_w + kl_w) * q - kl_w * p
+    dz = dz.scatter_add(1, idx, (-ce_w).expand(idx.shape))
+    return ce, kl, (dz * inv_n).to(z.dtype)
+
+
+def _dense_t1_kl_only_eager(
+    z: torch.Tensor,
+    t_z: torch.Tensor,
+    kl_w: torch.Tensor,
+    inv_n: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    zf = z.float()
+    zf = zf - zf.amax(dim=-1, keepdim=True)
+    log_q = F.log_softmax(zf, dim=-1)
+
+    tzf = t_z.float()
+    t_max = tzf.amax(dim=-1, keepdim=True)
+    tzf = tzf - torch.where(torch.isfinite(t_max), t_max, torch.zeros_like(t_max))
+    log_p = F.log_softmax(tzf, dim=-1)
+    p = log_p.exp()
+
+    kl = torch.where(p > 0.0, p * (log_p - log_q), torch.zeros_like(p)).sum()
+    dz = kl_w * (log_q.exp() - p)
+    return kl, (dz * inv_n).to(z.dtype)
+
+
+_COMPILED_CACHE: dict[str, Callable | None] = {}
+
+
+def _get_compiled_t1(kind: str, dynamic: bool) -> Callable | None:
+    key = f"{kind}_{'dyn' if dynamic else 'static'}"
+    if key in _COMPILED_CACHE:
+        return _COMPILED_CACHE[key]
+    fn = _dense_t1_ce_kl_eager if kind == "ce_kl" else _dense_t1_kl_only_eager
+    try:
+        compiled = torch.compile(fn, fullgraph=True, dynamic=dynamic)
+    except Exception:
+        compiled = None
+    _COMPILED_CACHE[key] = compiled
+    return compiled
+
+
+def _empty_loss_result(
+    hiddens: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return a graph-connected zero combined loss plus separate detached metric zeros for N=0."""
+    combined = hiddens[:0].sum().float() + lm_head_weight[:0].sum().float()
+    zero_ce = torch.zeros((), device=hiddens.device, dtype=torch.float32)
+    zero_kl = torch.zeros((), device=hiddens.device, dtype=torch.float32)
+    return combined, zero_ce, zero_kl
 
 
 class _TiledLinearCEBucketKDFn(torch.autograd.Function):
@@ -27,14 +111,16 @@ class _TiledLinearCEBucketKDFn(torch.autograd.Function):
         temperature: float,
         tile_size: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        n_rows, d_dim = hiddens.shape
+        n_rows, _d_dim = hiddens.shape
         device = hiddens.device
         need_h_grad = hiddens.requires_grad
         need_w_grad = weight.requires_grad
         need_grad = need_h_grad or need_w_grad
 
         if n_rows == 0:
-            zero = torch.zeros((), device=device, dtype=torch.float32)
+            zero_c = torch.zeros((), device=device, dtype=torch.float32)
+            zero_ce = torch.zeros((), device=device, dtype=torch.float32)
+            zero_kl = torch.zeros((), device=device, dtype=torch.float32)
             ctx.save_for_backward(
                 torch.empty_like(hiddens) if need_h_grad else None,
                 torch.zeros_like(weight) if need_w_grad else None,
@@ -42,12 +128,17 @@ class _TiledLinearCEBucketKDFn(torch.autograd.Function):
             ctx.need_h_grad = need_h_grad
             ctx.need_w_grad = need_w_grad
             ctx.weight_dtype = weight.dtype
-            ctx.mark_non_differentiable(zero)
-            return zero, zero, zero
+            ctx.mark_non_differentiable(zero_ce, zero_kl)
+            return zero_c, zero_ce, zero_kl
 
         inv_n = 1.0 / float(n_rows)
         temp = float(temperature)
-        use_kd = (kl_weight > 0.0) and (topk_ids is not None) and (topk_logprobs is not None) and (log_tail is not None)
+        use_kd = (
+            (kl_weight > 0.0)
+            and (topk_ids is not None)
+            and (topk_logprobs is not None)
+            and (log_tail is not None)
+        )
         ce_sum = torch.zeros((), device=device, dtype=torch.float32)
         kl_sum = torch.zeros((), device=device, dtype=torch.float32)
 
@@ -64,19 +155,21 @@ class _TiledLinearCEBucketKDFn(torch.autograd.Function):
                 h_tile = hiddens[start:end]
                 h_w = h_tile.to(w_dtype) if h_tile.dtype != w_dtype else h_tile
                 z = F.linear(h_w, weight).float()  # (m, V)
+                # Center student logits in FP32 to prevent catastrophic cancellation under large offsets.
+                z.sub_(z.amax(dim=-1, keepdim=True))
 
                 lse_1 = torch.logsumexp(z, dim=-1, keepdim=True)  # (m, 1)
+                log_q_1 = z - lse_1
                 t_tile = targets[start:end].long()
                 if ce_weight > 0.0:
-                    target_z = z.gather(1, t_tile.unsqueeze(1)).squeeze(1)
-                    ce_sum.add_((lse_1.squeeze(1) - target_z).sum())
+                    ce_sum.add_(-log_q_1.gather(1, t_tile.unsqueeze(1)).squeeze(1).sum())
 
                 d_z: torch.Tensor | None = None
                 if need_grad:
                     d_z = torch.zeros_like(z)
 
                 if ce_weight > 0.0 and d_z is not None:
-                    prob_1 = (z - lse_1).exp()
+                    prob_1 = log_q_1.exp()
                     prob_1.scatter_add_(
                         1,
                         t_tile.unsqueeze(1),
@@ -90,16 +183,17 @@ class _TiledLinearCEBucketKDFn(torch.autograd.Function):
                     if temp == 1.0:
                         z_s = z
                         lse_t = lse_1
+                        log_q = log_q_1
                     else:
                         z_s = z / temp
                         lse_t = torch.logsumexp(z_s, dim=-1, keepdim=True)
-                    log_q = z_s - lse_t  # (m, V)
+                        log_q = z_s - lse_t  # (m, V)
 
                     idx = topk_ids[start:end].long()  # (m, K)
                     k_dim = idx.shape[1]
                     log_q_top = log_q.gather(1, idx)  # (m, K)
 
-                    # Numerically exact non-top-K log tail mass via masked logsumexp (zero cancellation).
+                    # Numerically exact non-top-K log tail mass in centered coordinates.
                     vocab_dim = z_s.shape[1]
                     if k_dim < vocab_dim:
                         z_masked = z_s.clone()
@@ -123,15 +217,27 @@ class _TiledLinearCEBucketKDFn(torch.autograd.Function):
                         has_tail, lp_tail, torch.full_like(lp_tail, float("-inf"))
                     )
                     lp_all = torch.cat([lp_top, lp_tail_safe.unsqueeze(1)], dim=1)  # (m, K+1)
-                    lp_norm = lp_all - torch.logsumexp(lp_all, dim=-1, keepdim=True)
+                    lp_lse = torch.logsumexp(lp_all, dim=-1, keepdim=True)
+                    if not bool(torch.isfinite(lp_lse).all().item()):
+                        raise ValueError(
+                            "Teacher distribution contains a row with zero total probability mass (non-finite logsumexp)."
+                        )
+                    lp_norm = lp_all - lp_lse
                     lp_top_n = lp_norm[:, :k_dim]
                     lp_tail_n = lp_norm[:, k_dim]
                     p_top = lp_top_n.exp()
                     p_tail = torch.where(has_tail, lp_tail_n.exp(), torch.zeros_like(lp_tail_n))
 
-                    kl_head = (p_top * (lp_top_n - log_q_top)).sum(dim=-1)
+                    # Sum KL strictly over positive teacher support (eliminates 0 * (-inf) NaNs).
+                    pos_head = p_top > 0.0
+                    kl_head = torch.where(
+                        pos_head,
+                        p_top * (lp_top_n - log_q_top),
+                        torch.zeros_like(p_top),
+                    ).sum(dim=-1)
+                    pos_tail = has_tail & (p_tail > 0.0)
                     kl_tail = torch.where(
-                        has_tail,
+                        pos_tail,
                         p_tail * (lp_tail_n - log_q_tail),
                         torch.zeros_like(p_tail),
                     )
@@ -143,14 +249,20 @@ class _TiledLinearCEBucketKDFn(torch.autograd.Function):
                         # For m not in S: T * (q_m - p_tail * exp(z_s,m - lse_tail))
                         # For m in S:     T * (q_m - p_m)
                         q_top = q.gather(1, idx)
-                        if z_masked is not None and bool(has_tail.any()):
+                        if z_masked is not None:
+                            # Mask inactive rows to -inf BEFORE exp so zero-tail rows never overflow to inf * 0 = NaN.
                             safe_lse_tail = torch.where(
                                 has_tail, lse_tail, torch.zeros_like(lse_tail)
                             ).unsqueeze(1)
-                            q_cond_tail = (z_masked - safe_lse_tail).exp()
+                            z_tail_active = torch.where(
+                                has_tail.unsqueeze(1),
+                                z_masked - safe_lse_tail,
+                                torch.full_like(z_masked, float("-inf")),
+                            )
+                            q_cond_tail = z_tail_active.exp()
                             q_cond_tail.mul_(p_tail.unsqueeze(1))
                             q.sub_(q_cond_tail)
-                            del q_cond_tail
+                            del z_tail_active, q_cond_tail
                         q.scatter_(1, idx, q_top - p_top)
                         d_z.add_(q, alpha=kl_weight * temp * inv_n)
                         del q, q_top
@@ -164,7 +276,7 @@ class _TiledLinearCEBucketKDFn(torch.autograd.Function):
                     if d_w is not None:
                         d_w.add_((d_z_w.t() @ h_w).float())
                     del d_z, d_z_w
-                del z
+                del z, log_q_1
 
         ce_mean = ce_sum * inv_n
         kl_mean = kl_sum * inv_n
@@ -207,6 +319,8 @@ class _TiledLinearDenseCEKDFn(torch.autograd.Function):
         kl_weight: float,
         temperature: float,
         tile_size: int,
+        shared_head: bool,
+        compile_t1: bool,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         n_rows = hiddens.shape[0]
         device = hiddens.device
@@ -215,7 +329,9 @@ class _TiledLinearDenseCEKDFn(torch.autograd.Function):
         need_grad = need_h_grad or need_w_grad
 
         if n_rows == 0:
-            zero = torch.zeros((), device=device, dtype=torch.float32)
+            zero_c = torch.zeros((), device=device, dtype=torch.float32)
+            zero_ce = torch.zeros((), device=device, dtype=torch.float32)
+            zero_kl = torch.zeros((), device=device, dtype=torch.float32)
             ctx.save_for_backward(
                 torch.empty_like(hiddens) if need_h_grad else None,
                 torch.zeros_like(weight) if need_w_grad else None,
@@ -223,8 +339,8 @@ class _TiledLinearDenseCEKDFn(torch.autograd.Function):
             ctx.need_h_grad = need_h_grad
             ctx.need_w_grad = need_w_grad
             ctx.weight_dtype = weight.dtype
-            ctx.mark_non_differentiable(zero)
-            return zero, zero, zero
+            ctx.mark_non_differentiable(zero_ce, zero_kl)
+            return zero_c, zero_ce, zero_kl
 
         inv_n = 1.0 / float(n_rows)
         temp = float(temperature)
@@ -239,23 +355,109 @@ class _TiledLinearDenseCEKDFn(torch.autograd.Function):
         w_dtype = weight.dtype
         step = max(1, int(tile_size))
 
+        # Joint-head optimization (astra7 Patch 3): fuse student + teacher projection into one GEMM
+        # when both use identical frozen head weights (verified once outside timed steps, or identical storage).
+        use_joint_head = False
+        if use_kd and teacher_logits is None and teacher_hiddens is not None and teacher_weight is not None:
+            same_storage = (
+                teacher_weight is weight
+                or (
+                    teacher_weight.data_ptr() == weight.data_ptr()
+                    and teacher_weight.shape == weight.shape
+                    and teacher_weight.stride() == weight.stride()
+                    and teacher_weight.dtype == weight.dtype
+                )
+            )
+            if shared_head and need_w_grad and not same_storage:
+                raise ValueError(
+                    "shared_head=True requires a frozen lm_head or teacher_lm_head_weight sharing exact storage."
+                )
+            if (shared_head or same_storage) and teacher_hiddens.shape[-1] == hiddens.shape[-1]:
+                use_joint_head = True
+
+        # Fast fused T=1 path (astra7 Patch 2): single student exp, centered logits, zero-prob-safe KL.
+        can_fast_t1 = use_kd and (temp == 1.0) and need_grad
+        use_compiled_t1 = can_fast_t1 and compile_t1 and (device.type == "cuda")
+        if can_fast_t1:
+            ce_w_t = torch.tensor(ce_weight, device=device, dtype=torch.float32)
+            kl_w_t = torch.tensor(kl_weight, device=device, dtype=torch.float32)
+            inv_n_t = torch.tensor(inv_n, device=device, dtype=torch.float32)
+        else:
+            ce_w_t = kl_w_t = inv_n_t = None
+
         with torch.no_grad():
             for start in range(0, n_rows, step):
                 end = min(n_rows, start + step)
                 m = end - start
                 h_tile = hiddens[start:end]
                 h_w = h_tile.to(w_dtype) if h_tile.dtype != w_dtype else h_tile
-                z = F.linear(h_w, weight).float()
-
-                lse_1 = torch.logsumexp(z, dim=-1, keepdim=True)
                 t_tile = targets[start:end].long()
+
+                if use_joint_head:
+                    assert teacher_hiddens is not None
+                    th = teacher_hiddens[start:end]
+                    if th.dtype != w_dtype:
+                        th = th.to(w_dtype)
+                    z_all = F.linear(torch.cat([h_w, th], dim=0), weight)
+                    z_raw, t_z_raw = z_all.split(m, dim=0)
+                    del z_all
+                else:
+                    z_raw = F.linear(h_w, weight)
+                    t_z_raw = None
+                    if use_kd:
+                        if teacher_logits is not None:
+                            t_z_raw = teacher_logits[start:end]
+                        else:
+                            assert teacher_hiddens is not None and teacher_weight is not None
+                            th = teacher_hiddens[start:end]
+                            if th.dtype != teacher_weight.dtype:
+                                th = th.to(teacher_weight.dtype)
+                            t_z_raw = F.linear(th, teacher_weight)
+
+                if can_fast_t1:
+                    assert t_z_raw is not None and ce_w_t is not None and kl_w_t is not None and inv_n_t is not None
+                    if teacher_logits is not None:
+                        t_row_max = t_z_raw.float().amax(dim=-1)
+                        if not bool(torch.isfinite(t_row_max).all().item()):
+                            raise ValueError(
+                                "Teacher logits contain a row with no finite entries (zero total probability mass)."
+                            )
+                    if ce_weight > 0.0:
+                        fn = (
+                            _get_compiled_t1("ce_kl", dynamic=(m != step))
+                            if use_compiled_t1
+                            else None
+                        ) or _dense_t1_ce_kl_eager
+                        ce_t, kl_t, d_z_w = fn(z_raw, t_z_raw, t_tile, ce_w_t, kl_w_t, inv_n_t)
+                        ce_sum.add_(ce_t)
+                        kl_sum.add_(kl_t)
+                    else:
+                        fn = (
+                            _get_compiled_t1("kl_only", dynamic=(m != step))
+                            if use_compiled_t1
+                            else None
+                        ) or _dense_t1_kl_only_eager
+                        kl_t, d_z_w = fn(z_raw, t_z_raw, kl_w_t, inv_n_t)
+                        kl_sum.add_(kl_t)
+                    if d_h is not None:
+                        d_h[start:end].copy_((d_z_w @ weight).to(d_h.dtype))
+                    if d_w is not None:
+                        d_w.add_((d_z_w.t() @ h_w).float())
+                    del z_raw, t_z_raw, d_z_w
+                    continue
+
+                # Generic path: arbitrary temperature, CE-only, or no-grad evaluation.
+                z = z_raw.float()
+                del z_raw
+                z.sub_(z.amax(dim=-1, keepdim=True))
+                lse_1 = torch.logsumexp(z, dim=-1, keepdim=True)
+                log_q_1 = z - lse_1
                 if ce_weight > 0.0:
-                    target_z = z.gather(1, t_tile.unsqueeze(1)).squeeze(1)
-                    ce_sum.add_((lse_1.squeeze(1) - target_z).sum())
+                    ce_sum.add_(-log_q_1.gather(1, t_tile.unsqueeze(1)).squeeze(1).sum())
 
                 d_z = torch.zeros_like(z) if need_grad else None
                 if ce_weight > 0.0 and d_z is not None:
-                    prob_1 = (z - lse_1).exp()
+                    prob_1 = log_q_1.exp()
                     prob_1.scatter_add_(
                         1,
                         t_tile.unsqueeze(1),
@@ -265,28 +467,30 @@ class _TiledLinearDenseCEKDFn(torch.autograd.Function):
                     del prob_1
 
                 if use_kd:
-                    if teacher_logits is not None:
-                        t_z = teacher_logits[start:end].float()
-                    else:
-                        assert teacher_hiddens is not None and teacher_weight is not None
-                        th = teacher_hiddens[start:end]
-                        if th.dtype != teacher_weight.dtype:
-                            th = th.to(teacher_weight.dtype)
-                        t_z = F.linear(th, teacher_weight).float()
+                    assert t_z_raw is not None
+                    t_z = t_z_raw.float()
+                    del t_z_raw
+                    t_max = t_z.amax(dim=-1, keepdim=True)
+                    if not bool(torch.isfinite(t_max).all().item()):
+                        raise ValueError(
+                            "Teacher logits contain a row with no finite entries (zero total probability mass)."
+                        )
+                    t_z = t_z - t_max
 
                     if temp == 1.0:
-                        log_q = z - lse_1
+                        log_q = log_q_1
                         log_p = F.log_softmax(t_z, dim=-1)
                     else:
                         log_q = F.log_softmax(z / temp, dim=-1)
                         log_p = F.log_softmax(t_z / temp, dim=-1)
                     p = log_p.exp()
-                    kl_sum.add_((temp * temp) * (p * (log_p - log_q)).sum())
+                    kl_terms = torch.where(p > 0.0, p * (log_p - log_q), torch.zeros_like(p))
+                    kl_sum.add_((temp * temp) * kl_terms.sum())
                     if d_z is not None:
                         q = log_q.exp()
                         d_z.add_(q - p, alpha=kl_weight * temp * inv_n)
                         del q
-                    del t_z, log_q, log_p, p
+                    del t_z, log_q, log_p, p, kl_terms
 
                 if d_z is not None:
                     d_z_w = d_z.to(w_dtype)
@@ -295,7 +499,7 @@ class _TiledLinearDenseCEKDFn(torch.autograd.Function):
                     if d_w is not None:
                         d_w.add_((d_z_w.t() @ h_w).float())
                     del d_z, d_z_w
-                del z
+                del z, log_q_1
 
         ce_mean = ce_sum * inv_n
         kl_mean = kl_sum * inv_n
@@ -318,7 +522,7 @@ class _TiledLinearDenseCEKDFn(torch.autograd.Function):
             grad_h = d_h * grad_combined.to(d_h.dtype)
         if ctx.need_w_grad and d_w is not None:
             grad_w = (d_w * grad_combined.float()).to(dtype=ctx.weight_dtype)
-        return grad_h, grad_w, None, None, None, None, None, None, None, None
+        return grad_h, grad_w, None, None, None, None, None, None, None, None, None, None
 
 
 def tiled_linear_ce_bucket_kd(
@@ -345,8 +549,12 @@ def tiled_linear_ce_bucket_kd(
     Returns:
         (combined_loss, ce_loss_detached, kl_loss_detached)
     """
-    if temperature <= 0.0:
-        raise ValueError(f"temperature must be > 0, got {temperature}")
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError(f"temperature must be finite and > 0, got {temperature}")
+    if tile_size <= 0:
+        raise ValueError(f"tile_size must be >= 1, got {tile_size}")
+    if hiddens.shape[0] == 0:
+        return _empty_loss_result(hiddens, lm_head_weight)
     return _TiledLinearCEBucketKDFn.apply(
         hiddens,
         lm_head_weight,
@@ -372,10 +580,23 @@ def tiled_linear_dense_ce_kd(
     kl_weight: float = 0.5,
     temperature: float = 1.0,
     tile_size: int = 32,
+    shared_head: bool = False,
+    compile_t1: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute exact CE + dense forward KL via tiled lm_head projection."""
-    if temperature <= 0.0:
-        raise ValueError(f"temperature must be > 0, got {temperature}")
+    """Compute exact CE + dense forward KL via tiled lm_head projection.
+
+    When `shared_head=True` (verified once outside timed loops that `lm_head_weight` and
+    `teacher_lm_head_weight` are identical frozen tensors), projects student and teacher
+    hiddens in a single joint GEMM per tile (33% fewer head weight reads).
+    When `temperature == 1.0` on CUDA/ROCm with `compile_t1=True`, uses a compiled
+    single-pass T=1 dense loss body.
+    """
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError(f"temperature must be finite and > 0, got {temperature}")
+    if tile_size <= 0:
+        raise ValueError(f"tile_size must be >= 1, got {tile_size}")
+    if hiddens.shape[0] == 0:
+        return _empty_loss_result(hiddens, lm_head_weight)
     return _TiledLinearDenseCEKDFn.apply(
         hiddens,
         lm_head_weight,
@@ -387,4 +608,6 @@ def tiled_linear_dense_ce_kd(
         float(kl_weight),
         float(temperature),
         int(tile_size),
+        bool(shared_head),
+        bool(compile_t1),
     )

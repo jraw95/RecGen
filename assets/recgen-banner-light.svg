@@ -1,120 +1,42 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="402" viewBox="0 0 1200 402">
-<rect x="0" y="0" width="1200" height="402" rx="0" fill="#f6f9fa"/>
-<text x="48" y="57" font-family="Liberation Mono, monospace" font-size="17" font-weight="700" text-anchor="start" fill="#00796a">HIERARCHICAL GENERATION   /   PYTORCH</text>
-<text x="42" y="172" font-family="Liberation Sans, Arial, sans-serif" font-size="115" font-weight="700" text-anchor="start" fill="#0c2333">RecGen</text>
-<text x="48" y="225" font-family="Liberation Sans, Arial, sans-serif" font-size="31" font-weight="400" text-anchor="start" fill="#0c2333">Four tokens per coarse step.</text>
-<text x="48" y="262" font-family="Liberation Sans, Arial, sans-serif" font-size="24" font-weight="400" text-anchor="start" fill="#476074">Distilled from Qwen3-0.6B</text>
-<g transform="translate(0 12)">
-<path d="M621 40.0 C725 40.0 715 100.0 812 100.0 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 42.7 C725 42.7 715 101.1 812 101.1 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 45.4 C725 45.4 715 102.2 812 102.2 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 48.1 C725 48.1 715 103.3 812 103.3 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 50.8 C725 50.8 715 104.4 812 104.4 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 53.5 C725 53.5 715 105.5 812 105.5 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 56.2 C725 56.2 715 106.6 812 106.6 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 58.9 C725 58.9 715 107.7 812 107.7 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 61.6 C725 61.6 715 108.8 812 108.8 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 64.3 C725 64.3 715 109.9 812 109.9 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 67.0 C725 67.0 715 111.0 812 111.0 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 69.7 C725 69.7 715 112.1 812 112.1 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<rect x="603" y="40" width="8" height="31" rx="3" fill="#395fc7"/>
-<path d="M621 97.0 C725 97.0 715 114.0 812 114.0 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 99.7 C725 99.7 715 115.1 812 115.1 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 102.4 C725 102.4 715 116.2 812 116.2 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 105.1 C725 105.1 715 117.3 812 117.3 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 107.8 C725 107.8 715 118.4 812 118.4 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 110.5 C725 110.5 715 119.5 812 119.5 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 113.2 C725 113.2 715 120.6 812 120.6 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 115.9 C725 115.9 715 121.7 812 121.7 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 118.6 C725 118.6 715 122.8 812 122.8 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 121.3 C725 121.3 715 123.9 812 123.9 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 124.0 C725 124.0 715 125.0 812 125.0 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 126.7 C725 126.7 715 126.1 812 126.1 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<rect x="603" y="97" width="8" height="31" rx="3" fill="#00796a"/>
-<path d="M621 154.0 C725 154.0 715 128.0 812 128.0 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 156.7 C725 156.7 715 129.1 812 129.1 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 159.4 C725 159.4 715 130.2 812 130.2 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 162.1 C725 162.1 715 131.3 812 131.3 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 164.8 C725 164.8 715 132.4 812 132.4 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 167.5 C725 167.5 715 133.5 812 133.5 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 170.2 C725 170.2 715 134.6 812 134.6 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 172.9 C725 172.9 715 135.7 812 135.7 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 175.6 C725 175.6 715 136.8 812 136.8 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 178.3 C725 178.3 715 137.9 812 137.9 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 181.0 C725 181.0 715 139.0 812 139.0 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 183.7 C725 183.7 715 140.1 812 140.1 H967" fill="none" stroke="#00796a" stroke-width="1.35" opacity="0.8"/>
-<rect x="603" y="154" width="8" height="31" rx="3" fill="#00796a"/>
-<path d="M621 211.0 C725 211.0 715 142.0 812 142.0 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 213.7 C725 213.7 715 143.1 812 143.1 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 216.4 C725 216.4 715 144.2 812 144.2 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 219.1 C725 219.1 715 145.3 812 145.3 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 221.8 C725 221.8 715 146.4 812 146.4 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 224.5 C725 224.5 715 147.5 812 147.5 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 227.2 C725 227.2 715 148.6 812 148.6 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 229.9 C725 229.9 715 149.7 812 149.7 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 232.6 C725 232.6 715 150.8 812 150.8 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 235.3 C725 235.3 715 151.9 812 151.9 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 238.0 C725 238.0 715 153.0 812 153.0 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<path d="M621 240.7 C725 240.7 715 154.1 812 154.1 H967" fill="none" stroke="#395fc7" stroke-width="1.35" opacity="0.8"/>
-<rect x="603" y="211" width="8" height="31" rx="3" fill="#395fc7"/>
-<path d="M797 183 l13 -84" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M807 187 l13 -92" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M817 191 l13 -100" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M827 195 l13 -108" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M837 199 l13 -116" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M847 203 l13 -124" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M857 207 l13 -132" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M867 211 l13 -140" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M877 236 l13 -190" fill="none" stroke="#b54a21" stroke-width="5" opacity="1"/>
-<path d="M887 183 l13 -84" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M897 187 l13 -92" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M907 191 l13 -100" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M917 195 l13 -108" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M927 199 l13 -116" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M937 203 l13 -124" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M947 207 l13 -132" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M957 211 l13 -140" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
-<path d="M967 236 l13 -190" fill="none" stroke="#b54a21" stroke-width="5" opacity="1"/>
-<path d="M973 106.0 C1032 106.0 1037 72 1101 72" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 107.65 C1032 107.65 1037 74 1101 74" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 109.3 C1032 109.3 1037 76 1101 76" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 110.95 C1032 110.95 1037 78 1101 78" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 112.6 C1032 112.6 1037 80 1101 80" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 114.25 C1032 114.25 1037 82 1101 82" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 115.9 C1032 115.9 1037 84 1101 84" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 117.55 C1032 117.55 1037 86 1101 86" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 119.2 C1032 119.2 1037 88 1101 88" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M1113 78 l10 10 21 -24" fill="none" stroke="#00796a" stroke-width="5" opacity="1"/>
-<path d="M973 124.0 C1032 124.0 1037 141 1101 141" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 125.65 C1032 125.65 1037 143 1101 143" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 127.3 C1032 127.3 1037 145 1101 145" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 128.95 C1032 128.95 1037 147 1101 147" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 130.6 C1032 130.6 1037 149 1101 149" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 132.25 C1032 132.25 1037 151 1101 151" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 133.9 C1032 133.9 1037 153 1101 153" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 135.55 C1032 135.55 1037 155 1101 155" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 137.2 C1032 137.2 1037 157 1101 157" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M1113 147 l10 10 21 -24" fill="none" stroke="#00796a" stroke-width="5" opacity="1"/>
-<path d="M973 142.0 C1032 142.0 1037 210 1101 210" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 143.65 C1032 143.65 1037 212 1101 212" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 145.3 C1032 145.3 1037 214 1101 214" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 146.95 C1032 146.95 1037 216 1101 216" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 148.6 C1032 148.6 1037 218 1101 218" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 150.25 C1032 150.25 1037 220 1101 220" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 151.9 C1032 151.9 1037 222 1101 222" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 153.55 C1032 153.55 1037 224 1101 224" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M973 155.2 C1032 155.2 1037 226 1101 226" fill="none" stroke="#395fc7" stroke-width="1.4" opacity="1"/>
-<path d="M1113 216 l10 10 21 -24" fill="none" stroke="#00796a" stroke-width="5" opacity="1"/>
-</g>
-<path d="M48 297L1152 297" fill="none" stroke="#cbd9df" stroke-width="1" opacity="1"/>
-<text x="48" y="345" font-family="Liberation Sans, Arial, sans-serif" font-size="33" font-weight="700" text-anchor="start" fill="#00796a">1.31×</text>
-<text x="48" y="376" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#476074">Teacher PPL · WT-2</text>
-<text x="305" y="345" font-family="Liberation Sans, Arial, sans-serif" font-size="33" font-weight="700" text-anchor="start" fill="#00796a">55×</text>
-<text x="305" y="376" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#476074">Hybrid KV · 64K</text>
-<text x="536" y="345" font-family="Liberation Sans, Arial, sans-serif" font-size="33" font-weight="700" text-anchor="start" fill="#00796a">KL = 0.0</text>
-<text x="536" y="376" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#476074">MTP-3 verification</text>
-<text x="795" y="345" font-family="Liberation Sans, Arial, sans-serif" font-size="33" font-weight="700" text-anchor="start" fill="#00796a">16.9×</text>
-<text x="795" y="376" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#476074">Faster TTFT · 64K</text>
-<text x="1055" y="345" font-family="Liberation Sans, Arial, sans-serif" font-size="33" font-weight="700" text-anchor="start" fill="#00796a">MIT</text>
-<text x="1055" y="376" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#476074">License</text>
+<title>RecGen · Four tokens per coarse step</title>
+<rect x="0" y="0" width="1200" height="402" fill="#f8f7f2"/>
+<text x="43" y="143" font-family="Liberation Sans, Arial, sans-serif" font-size="138" font-weight="700" letter-spacing="-5" text-anchor="start" fill="#12191b">RecGen</text>
+<text x="52" y="192" font-family="Liberation Sans, Arial, sans-serif" font-size="27" font-weight="400" letter-spacing="-0.7" text-anchor="start" fill="#12191b">Hierarchical Transformer Distillation</text>
+<text x="53" y="227" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" letter-spacing="0" text-anchor="start" fill="#485558">Qwen3-0.6B  ·  Four tokens per coarse step</text>
+<rect x="758" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="780" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="802" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="824" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="846" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="868" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="890" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="912" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="934" y="57" width="16" height="128" fill="#006e60"/>
+<text x="931" y="47" font-family="Liberation Mono, Courier New, monospace" font-size="18" font-weight="700" letter-spacing="0" text-anchor="start" fill="#006e60">08</text>
+<rect x="956" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="978" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="1000" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="1022" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="1044" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="1066" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="1088" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="1110" y="87" width="16" height="98" fill="#a0aaa6"/>
+<rect x="1132" y="57" width="16" height="128" fill="#006e60"/>
+<text x="1129" y="47" font-family="Liberation Mono, Courier New, monospace" font-size="18" font-weight="700" letter-spacing="0" text-anchor="start" fill="#006e60">17</text>
+<text x="758" y="227" font-family="Liberation Mono, Courier New, monospace" font-size="17" font-weight="700" letter-spacing="0.4" text-anchor="start" fill="#485558">18 LAYERS</text>
+<text x="1148" y="227" font-family="Liberation Mono, Courier New, monospace" font-size="17" font-weight="700" letter-spacing="0.4" text-anchor="end" fill="#006e60">2 GLOBAL</text>
+<rect x="52" y="257" width="1096" height="1" fill="#12191b"/>
+<text x="50" y="317" font-family="Liberation Sans, Arial, sans-serif" font-size="49" font-weight="700" letter-spacing="-2" text-anchor="start" fill="#006e60">55×</text>
+<text x="52" y="348" font-family="Liberation Sans, Arial, sans-serif" font-size="20" font-weight="700" letter-spacing="-0.45" text-anchor="start" fill="#12191b">Hybrid KV compression</text>
+<text x="52" y="375" font-family="Liberation Sans, Arial, sans-serif" font-size="17" font-weight="400" letter-spacing="0" text-anchor="start" fill="#485558">64K · A100</text>
+<text x="330" y="317" font-family="Liberation Sans, Arial, sans-serif" font-size="49" font-weight="700" letter-spacing="-2" text-anchor="start" fill="#12191b">+38.5%</text>
+<text x="332" y="348" font-family="Liberation Sans, Arial, sans-serif" font-size="20" font-weight="700" letter-spacing="-0.45" text-anchor="start" fill="#12191b">Lossless MTP-3 boost</text>
+<text x="332" y="375" font-family="Liberation Sans, Arial, sans-serif" font-size="17" font-weight="400" letter-spacing="0" text-anchor="start" fill="#485558">B=1 · A100</text>
+<text x="610" y="317" font-family="Liberation Sans, Arial, sans-serif" font-size="49" font-weight="700" letter-spacing="-2" text-anchor="start" fill="#12191b">8.22×</text>
+<text x="612" y="348" font-family="Liberation Sans, Arial, sans-serif" font-size="20" font-weight="700" letter-spacing="-0.45" text-anchor="start" fill="#12191b">Decode throughput</text>
+<text x="612" y="375" font-family="Liberation Sans, Arial, sans-serif" font-size="17" font-weight="400" letter-spacing="0" text-anchor="start" fill="#485558">B=32 · R9700</text>
+<text x="890" y="317" font-family="Liberation Sans, Arial, sans-serif" font-size="49" font-weight="700" letter-spacing="-2" text-anchor="start" fill="#12191b">1.31×</text>
+<text x="892" y="348" font-family="Liberation Sans, Arial, sans-serif" font-size="20" font-weight="700" letter-spacing="-0.45" text-anchor="start" fill="#12191b">Teacher perplexity</text>
+<text x="892" y="375" font-family="Liberation Sans, Arial, sans-serif" font-size="17" font-weight="400" letter-spacing="0" text-anchor="start" fill="#485558">WikiText-2</text>
 </svg>

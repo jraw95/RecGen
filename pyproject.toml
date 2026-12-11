@@ -1,13 +1,25 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "recgen"
-version = "0.1.0"
-description = "Open PyTorch implementation of hierarchical generation (arXiv:2512.20687) + Transformer-to-RecGen converter, distillation trainer, and long-context benchmark runtime"
+version = "0.2.0"
+description = "Distill pretrained Transformers into hierarchical PyTorch models with hybrid KV caching and lossless speculative decoding."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
+keywords = [
+    "hierarchical-transformer",
+    "kv-cache-compression",
+    "speculative-decoding",
+    "mtp",
+    "distillation",
+    "llm-inference",
+    "pytorch",
+    "qwen3",
+]
 dependencies = [
     "torch>=2.2",
     "numpy",
@@ -16,9 +28,15 @@ dependencies = [
 
 [project.optional-dependencies]
 hf = [
-    "transformers>=4.45",
+    "transformers>=4.51",
     "accelerate>=0.30",
 ]
+
+[project.urls]
+Homepage = "https://github.com/jraw95/RecGen"
+Repository = "https://github.com/jraw95/RecGen"
+Issues = "https://github.com/jraw95/RecGen/issues"
+Documentation = "https://github.com/jraw95/RecGen/blob/main/DESIGN.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]

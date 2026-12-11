@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="602" viewBox="0 0 1200 602">
+<rect x="0" y="0" width="1200" height="602" rx="0" fill="#f6f9fa"/>
+<text x="40" y="44" font-family="Liberation Mono, monospace" font-size="17" font-weight="700" text-anchor="start" fill="#00796a">E2    /    GROUNDED L = 1    ·    18 COARSE   /   2 EARLY + 8 DEEP</text>
+<text x="40" y="97" font-family="Liberation Sans, Arial, sans-serif" font-size="40" font-weight="700" text-anchor="start" fill="#0c2333">Two paths condition each four-token block</text>
+<rect x="40" y="134" width="286" height="124" rx="10" fill="#e7eff3"/>
+<rect x="40" y="146" width="4" height="100" rx="2" fill="#00796a"/>
+<text x="58" y="163" font-family="Liberation Mono, monospace" font-size="17" font-weight="700" text-anchor="start" fill="#00796a">01   COMMITTED TOKENS</text>
+<text x="58" y="201" font-family="Liberation Sans, Arial, sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#0c2333">Fold 4 → 1</text>
+<text x="58" y="235" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#476074">[B, T, D] → [B, T/4, D]</text>
+<rect x="363" y="134" width="420" height="124" rx="10" fill="#e7eff3"/>
+<rect x="363" y="146" width="4" height="100" rx="2" fill="#00796a"/>
+<text x="381" y="163" font-family="Liberation Mono, monospace" font-size="17" font-weight="700" text-anchor="start" fill="#00796a">02   HYBRID ENCODER</text>
+<text x="381" y="201" font-family="Liberation Sans, Arial, sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#0c2333">2 global + 16 sliding window</text>
+<text x="381" y="235" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#476074">W = 32 blocks   ·   ¼ token rate</text>
+<rect x="382" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="403" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="424" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="445" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="466" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="487" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="508" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="529" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="550" y="271" width="16" height="12" rx="2" fill="#b54a21"/>
+<rect x="571" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="592" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="613" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="634" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="655" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="676" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="697" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="718" y="271" width="16" height="12" rx="2" fill="#00796a"/>
+<rect x="739" y="271" width="16" height="12" rx="2" fill="#b54a21"/>
+<rect x="820" y="134" width="340" height="124" rx="10" fill="#e7eff3"/>
+<rect x="820" y="146" width="4" height="100" rx="2" fill="#00796a"/>
+<text x="838" y="163" font-family="Liberation Mono, monospace" font-size="17" font-weight="700" text-anchor="start" fill="#00796a">03   MULTI-TAP  (8, 17)</text>
+<text x="838" y="201" font-family="Liberation Sans, Arial, sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#0c2333">Project R = 4 vectors</text>
+<text x="838" y="235" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#476074">[B, 4, D] per block</text>
+<path d="M326 196L360 196" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
+<path d="M351 190 l9 6 -9 6" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
+<path d="M783 196L817 196" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
+<path d="M808 190 l9 6 -9 6" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
+<rect x="40" y="328" width="286" height="124" rx="10" fill="#e7eff3"/>
+<rect x="40" y="340" width="4" height="100" rx="2" fill="#395fc7"/>
+<text x="58" y="357" font-family="Liberation Mono, monospace" font-size="17" font-weight="700" text-anchor="start" fill="#395fc7">04   TOKEN INPUT</text>
+<text x="58" y="395" font-family="Liberation Sans, Arial, sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#0c2333">Overlap w = 1</text>
+<text x="58" y="429" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#476074">Last token + local history</text>
+<rect x="363" y="328" width="420" height="124" rx="10" fill="#e7eff3"/>
+<rect x="363" y="340" width="4" height="100" rx="2" fill="#395fc7"/>
+<text x="381" y="357" font-family="Liberation Mono, monospace" font-size="17" font-weight="700" text-anchor="start" fill="#395fc7">05   TOKEN PATH</text>
+<text x="381" y="395" font-family="Liberation Sans, Arial, sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#0c2333">2 early layers → SwiGLU</text>
+<text x="381" y="429" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#476074">Residual adapter   ·   full token rate</text>
+<rect x="820" y="328" width="340" height="124" rx="10" fill="#e7eff3"/>
+<rect x="820" y="340" width="4" height="100" rx="2" fill="#395fc7"/>
+<text x="838" y="357" font-family="Liberation Mono, monospace" font-size="17" font-weight="700" text-anchor="start" fill="#395fc7">06   JOIN PREFIX + TOKENS</text>
+<text x="838" y="395" font-family="Liberation Sans, Arial, sans-serif" font-size="25" font-weight="700" text-anchor="start" fill="#0c2333">8 local decoder layers</text>
+<text x="838" y="429" font-family="Liberation Sans, Arial, sans-serif" font-size="19" font-weight="400" text-anchor="start" fill="#476074">Span R + w + C = 9   ·   reset</text>
+<path d="M326 390L360 390" fill="none" stroke="#395fc7" stroke-width="2" opacity="1"/>
+<path d="M351 384 l9 6 -9 6" fill="none" stroke="#395fc7" stroke-width="2" opacity="1"/>
+<path d="M783 390L817 390" fill="none" stroke="#395fc7" stroke-width="2" opacity="1"/>
+<path d="M808 384 l9 6 -9 6" fill="none" stroke="#395fc7" stroke-width="2" opacity="1"/>
+<path d="M985 258 v66 m-6 -9 l6 9 6 -9" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
+<path d="M985 452 v66 m-6 -9 l6 9 6 -9" fill="none" stroke="#395fc7" stroke-width="2" opacity="1"/>
+<rect x="40" y="522" width="1120" height="58" rx="9" fill="#e7eff3"/>
+<text x="60" y="559" font-family="Liberation Sans, Arial, sans-serif" font-size="23" font-weight="700" text-anchor="start" fill="#00796a">MTP-3</text>
+<text x="165" y="559" font-family="Liberation Sans, Arial, sans-serif" font-size="22" font-weight="700" text-anchor="start" fill="#0c2333">Draft three → verify with RecGen → commit the block</text>
+<text x="1125" y="559" font-family="Liberation Sans, Arial, sans-serif" font-size="20" font-weight="700" text-anchor="end" fill="#00796a">Exact sampling  ·  KL = 0.0</text>
+<path d="M40 551 H18 V196 H36 m-8 -6 l8 6 -8 6" fill="none" stroke="#00796a" stroke-width="2" opacity="1"/>
+</svg>

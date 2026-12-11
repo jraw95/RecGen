@@ -388,7 +388,7 @@ class SwiGLUMLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
-_UNSET_WINDOW: Any = object()
+_UNSET_WINDOW: int = -1
 
 
 class TransformerBlock(nn.Module):
@@ -408,9 +408,9 @@ class TransformerBlock(nn.Module):
         rope: RotaryEmbedding,
         layer_cache: LayerKVCache | None = None,
         use_cache: bool = False,
-        sliding_window: Any = _UNSET_WINDOW,
+        sliding_window: int | None = _UNSET_WINDOW,
     ) -> torch.Tensor:
-        win = self.sliding_window if sliding_window is _UNSET_WINDOW else sliding_window
+        win = self.sliding_window if sliding_window == _UNSET_WINDOW else sliding_window
         h = x + self.self_attn(
             self.input_layernorm(x), rope=rope, layer_cache=layer_cache, use_cache=use_cache,
             sliding_window=win,

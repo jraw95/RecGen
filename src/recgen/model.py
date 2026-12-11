@@ -435,13 +435,35 @@ class RecGenModel(nn.Module):
     def meta_block_size(self) -> int:
         return self.config.meta_block_size
 
-    def set_gradient_checkpointing(self, enabled: bool = True) -> None:
-        stacks = list(self.encoders) + list(self.decoders)
-        if self.early_token_decoder is not None:
-            stacks.append(self.early_token_decoder)
-        for stack in stacks:
+    def set_gradient_checkpointing(
+        self,
+        enabled: bool = True,
+        *,
+        mode: Literal["off", "full", "encoder_only"] | None = None,
+    ) -> None:
+        if mode is None:
+            enc_on = bool(enabled)
+            dec_on = bool(enabled)
+        elif mode == "off":
+            enc_on = False
+            dec_on = False
+        elif mode == "encoder_only":
+            enc_on = True
+            dec_on = False
+        elif mode == "full":
+            enc_on = True
+            dec_on = True
+        else:
+            raise ValueError(f"Unsupported gradient checkpointing mode: {mode!r}")
+        for stack in self.encoders:
             if hasattr(stack, "gradient_checkpointing"):
-                stack.gradient_checkpointing = enabled
+                stack.gradient_checkpointing = enc_on
+        dec_stacks: list[nn.Module] = list(self.decoders)
+        if self.early_token_decoder is not None:
+            dec_stacks.append(self.early_token_decoder)
+        for stack in dec_stacks:
+            if hasattr(stack, "gradient_checkpointing"):
+                stack.gradient_checkpointing = dec_on
 
     def merge_lora(self) -> int:
         """Merge all LoRA adapters into base linear weights for zero-overhead inference."""

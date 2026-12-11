@@ -166,7 +166,14 @@ class LoRALinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x.to(self.base.weight.dtype) if x.dtype != self.base.weight.dtype else x)
         dx = self.dropout(x)
-        # Astra-8 P2 #6: compute LoRA inner product & scaling in FP32 to prevent FP16 overflow before scaling.
+        # Astra-8 P2 #6: only FP16 risks pre-scaling overflow (max 65504); BF16 shares FP32's
+        # exponent range, so running BF16 directly keeps LoRA on Tensor Cores without FP32 casts.
+        if out.dtype == torch.bfloat16:
+            dx_bf16 = dx if dx.dtype == torch.bfloat16 else dx.to(torch.bfloat16)
+            la_bf16 = self.lora_a if self.lora_a.dtype == torch.bfloat16 else self.lora_a.to(torch.bfloat16)
+            lb_bf16 = self.lora_b if self.lora_b.dtype == torch.bfloat16 else self.lora_b.to(torch.bfloat16)
+            delta = F.linear(F.linear(dx_bf16, la_bf16), lb_bf16) * float(self.scaling)
+            return out + delta
         with torch.amp.autocast(device_type=x.device.type, enabled=False):
             delta = F.linear(F.linear(dx.float(), self.lora_a.float()), self.lora_b.float()) * float(self.scaling)
         return out + delta.to(out.dtype)

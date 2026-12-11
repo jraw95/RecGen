@@ -308,6 +308,35 @@ class TestNanbeige2Loop(unittest.TestCase):
         self.assertEqual(info["logical_num_layers"], 44)
         self.assertEqual(info["stock_kv_bytes_per_token_bf16"], 44 * 2 * 8 * 128 * 2)
 
+    def test_bf16_lora_fast_path_and_selective_grad_ckpt_mode(self) -> None:
+        base = nn.Linear(32, 48, bias=False).to(torch.bfloat16)
+        lora = LoRALinear(base, rank=8, alpha=16.0, freeze_base=True)
+        lora.lora_a.data = lora.lora_a.data.float()
+        lora.lora_b.data = torch.randn_like(lora.lora_b, dtype=torch.float32) * 0.05
+        x = torch.randn(2, 6, 32, dtype=torch.bfloat16)
+        y_bf16 = lora(x)
+        self.assertEqual(y_bf16.dtype, torch.bfloat16)
+        ref = base(x).float() + (x.float() @ lora.lora_a.float().T @ lora.lora_b.float().T) * lora.scaling
+        self.assertLess((y_bf16.float() - ref).abs().max().item(), 2e-2)
+
+        teacher = SyntheticNanbeigeForCausalLM(skip_loop_final_norm=False).eval()
+        spec = ConversionSpec(
+            chunk_sizes=(4,),
+            converter_prefix_lengths=(4,),
+            encoder_layers=(6,),
+            decoder_layers=(3,),
+            early_token_layers=1,
+            grounded_l1_recgen=True,
+        )
+        m, _ = convert_from_hf_causal_lm(teacher, spec)
+        m.set_gradient_checkpointing(mode="encoder_only")
+        self.assertTrue(m.encoders[0].gradient_checkpointing)
+        self.assertFalse(m.decoders[0].gradient_checkpointing)
+        assert m.early_token_decoder is not None
+        self.assertFalse(m.early_token_decoder.gradient_checkpointing)
+        m.set_gradient_checkpointing(mode="off")
+        self.assertFalse(m.encoders[0].gradient_checkpointing)
+
 
 if __name__ == "__main__":
     unittest.main()

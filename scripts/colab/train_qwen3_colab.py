@@ -218,7 +218,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-grad-norm", type=float, default=1.0)
     p.add_argument("--loss-tile-size", type=int, default=256)
     p.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--grad-ckpt-mode", choices=["auto", "off", "encoder_only", "full"], default="auto",
+                   help="Gradient checkpointing scope ('auto' follows --grad-ckpt; 'encoder_only' checkpoints F^(1) only).")
     p.add_argument("--compile-t1", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--compile-backbones", action=argparse.BooleanOptionalAction, default=False,
+                   help="In-place block-level torch.compile on teacher and student Transformer blocks (preserves state_dict keys).")
     p.add_argument("--shared-head", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--amp-dtype", choices=["auto", "bf16", "fp16"], default="auto",
                    help="CUDA autocast dtype: 'auto' picks bf16 on SM80+/ROCm and fp16+GradScaler on Turing T4.")
@@ -991,14 +995,37 @@ def convert_student(teacher: nn.Module, a: argparse.Namespace) -> tuple[RecGenMo
         aliased = alias_frozen_teacher_weights(
             m, teacher, alias_encoder_base=(a.init_from_ckpt is None)
         )
-    m.set_gradient_checkpointing(a.grad_ckpt)
+    ckpt_mode = getattr(a, "grad_ckpt_mode", "auto")
+    if ckpt_mode == "auto":
+        ckpt_mode = "full" if a.grad_ckpt else "off"
+    m.set_gradient_checkpointing(mode=ckpt_mode)
     n_train = sum(p.numel() for p in m.parameters() if p.requires_grad)
     print(
         f"[model] embed_tokens & lm_head frozen; trainable params={n_train:,}, "
-        f"boundary_layer={boundary_layer}, aliased_frozen_params={aliased:,}",
+        f"boundary_layer={boundary_layer}, aliased_frozen_params={aliased:,}, grad_ckpt={ckpt_mode}",
         flush=True,
     )
     return m, boundary_layer
+
+
+def compile_transformer_backbones(m: RecGenModel, teacher: nn.Module) -> int:
+    """Apply in-place block-level `torch.compile(dynamic=True)` preserving exact state_dict keys."""
+    if not hasattr(nn.Module, "compile"):
+        return 0
+    compiled = 0
+    for stack in list(m.encoders) + list(m.decoders) + ([m.early_token_decoder] if m.early_token_decoder is not None else []):
+        layers = getattr(stack, "layers", None)
+        if layers is None:
+            continue
+        for blk in layers:
+            blk.compile(dynamic=True)
+            compiled += 1
+    t_layers = getattr(getattr(teacher, "model", None), "layers", None)
+    if t_layers is not None:
+        for blk in t_layers:
+            blk.compile(dynamic=True)
+            compiled += 1
+    return compiled
 
 
 @torch.no_grad()
@@ -1985,6 +2012,9 @@ def main(argv: list[str] | None = None) -> None:
     torch.manual_seed(a.seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(a.seed)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
 
     tok = load_hf_tokenizer(a.model_id, trust_remote_code=a.trust_remote_code)
 
@@ -2048,6 +2078,9 @@ def main(argv: list[str] | None = None) -> None:
         cal_bsz = min(8, len(stream.data))
         cal_x = stream.batch(cal_bsz, device)
         calibrate_student(model, teacher, cal_x, boundary_layer, amp_dtype=teacher_dtype)
+    if getattr(a, "compile_backbones", False) and device.type == "cuda":
+        n_comp = compile_transformer_backbones(model, teacher)
+        print(f"[compile] enabled block-level torch.compile(dynamic=True) on {n_comp} blocks", flush=True)
 
     run_training(model, teacher, boundary_layer, stream, prompt_stream, tok, datasets, a, device)
     gc.collect()

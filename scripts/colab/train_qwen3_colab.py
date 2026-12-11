@@ -86,6 +86,45 @@ def format_qwen3_chat(user_text: str, assistant_text: str, with_system: bool = F
     return "".join(parts)
 
 
+def format_chat_turn(tok: Any | None, user_text: str, assistant_text: str, with_system: bool = True) -> str:
+    """Format a chat turn using the model's native chat template when available, else ChatML."""
+    if tok is not None and getattr(tok, "chat_template", None) and hasattr(tok, "apply_chat_template"):
+        msgs: list[dict[str, str]] = []
+        if with_system:
+            msgs.append({"role": "system", "content": "You are a helpful, concise assistant."})
+        msgs.append({"role": "user", "content": user_text})
+        msgs.append({"role": "assistant", "content": assistant_text})
+        try:
+            return str(
+                tok.apply_chat_template(
+                    msgs, tokenize=False, add_generation_prompt=False, enable_thinking=False
+                )
+            )
+        except TypeError:
+            try:
+                return str(tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=False))
+            except Exception:
+                pass
+        except Exception:
+            pass
+    return format_qwen3_chat(user_text, assistant_text, with_system=with_system)
+
+
+def load_hf_tokenizer(model_id: str, trust_remote_code: bool = True) -> Any:
+    from transformers import AutoTokenizer
+
+    prefer_slow = "nanbeige" in model_id.lower()
+    if prefer_slow:
+        try:
+            return AutoTokenizer.from_pretrained(model_id, use_fast=False, trust_remote_code=trust_remote_code)
+        except Exception:
+            pass
+    try:
+        return AutoTokenizer.from_pretrained(model_id, trust_remote_code=trust_remote_code)
+    except Exception:
+        return AutoTokenizer.from_pretrained(model_id, use_fast=False, trust_remote_code=trust_remote_code)
+
+
 # ---------------------------------------------------------------------------
 # CLI Arguments
 # ---------------------------------------------------------------------------
@@ -96,6 +135,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Model & output
     p.add_argument("--model-id", type=str, default="Qwen/Qwen3-0.6B")
+    p.add_argument("--trust-remote-code", action=argparse.BooleanOptionalAction, default=True,
+                   help="Pass trust_remote_code=True to Hugging Face AutoModel/AutoTokenizer (needed for Nanbeige 4.3-3B).")
     p.add_argument("--output-dir", type=Path, default=ROOT / "runs/colab_qwen3")
     p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     p.add_argument("--seed", type=int, default=42)
@@ -131,6 +172,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="If --wiki-valid is omitted on online runs, download WikiText-2 validation split.")
 
     # Architecture / ConversionSpec
+    p.add_argument("--num-coarse-layers", type=int, default=0,
+                   help="Explicit logical layer count for coarse encoder F^(1) (0 = auto: logical_layers - num_local_dec_layers).")
     p.add_argument("--num-local-dec-layers", type=int, default=8)
     p.add_argument("--early-token-layers", type=int, default=0)
     p.add_argument("--decoder-overlap-tokens", type=int, default=0)
@@ -141,6 +184,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--adapt-mode", choices=["full", "lora"], default="full")
     p.add_argument("--lora-rank", type=int, default=32)
     p.add_argument("--lora-alpha", type=float, default=64.0)
+    p.add_argument("--alias-frozen-weights", action=argparse.BooleanOptionalAction, default=False,
+                   help="Share frozen embedding, lm_head, and frozen LoRA base weight tensors directly with teacher to save VRAM.")
+    p.add_argument("--optimizer", choices=["adamw", "adamw8bit"], default="adamw")
 
     # Forward-compatible ConversionSpec optional flags
     p.add_argument("--encoder-tap-layers", type=str, default="",
@@ -331,7 +377,7 @@ def iter_web_docs(include_wikitext2: bool, wiki_train_path: Path | None) -> Iter
             yield "fineweb_edu", txt
 
 
-def iter_chat_docs(cache_dir: Path) -> Iterator[tuple[str, str]]:
+def iter_chat_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[str, str]]:
     items: Any = None
     try:
         items = _try_load_hf_dataset("yahma/alpaca-cleaned", split="train", streaming=True)
@@ -347,10 +393,10 @@ def iter_chat_docs(cache_dir: Path) -> Iterator[tuple[str, str]]:
         if not instr or not out:
             continue
         user_msg = f"{instr}\n\n{inp}" if inp else instr
-        yield "alpaca_chatml", format_qwen3_chat(user_msg, out, with_system=(idx % 2 == 0))
+        yield "alpaca_chatml", format_chat_turn(tok, user_msg, out, with_system=(idx % 2 == 0))
 
 
-def iter_code_docs(cache_dir: Path) -> Iterator[tuple[str, str]]:
+def iter_code_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[str, str]]:
     sources = (
         ("evol_code", "nickrosh/Evol-Instruct-Code-80k-v1"),
         ("code_alpaca", "sahil2801/CodeAlpaca-20k"),
@@ -377,7 +423,7 @@ def iter_code_docs(cache_dir: Path) -> Iterator[tuple[str, str]]:
             user_msg = f"{instr}\n\n{inp}" if inp else instr
             yielded_any = True
             if idx % 2 == 0:
-                yield f"{key}_chatml", format_qwen3_chat(user_msg, out, with_system=(idx % 4 == 0))
+                yield f"{key}_chatml", format_chat_turn(tok, user_msg, out, with_system=(idx % 4 == 0))
             else:
                 yield f"{key}_raw", f"{user_msg}\n\n{out}"
         if yielded_any:
@@ -385,7 +431,7 @@ def iter_code_docs(cache_dir: Path) -> Iterator[tuple[str, str]]:
             continue
 
 
-def iter_clean_math_docs(cache_dir: Path) -> Iterator[tuple[str, str]]:
+def iter_clean_math_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[str, str]]:
     items: Any = None
     try:
         items = _try_load_hf_dataset("meta-math/MetaMathQA", split="train", streaming=True)
@@ -404,7 +450,7 @@ def iter_clean_math_docs(cache_dir: Path) -> Iterator[tuple[str, str]]:
         if not query or not response:
             continue
         if idx % 2 == 0:
-            yield "metamath_ansaug_chatml", format_qwen3_chat(query, response, with_system=(idx % 4 == 0))
+            yield "metamath_ansaug_chatml", format_chat_turn(tok, query, response, with_system=(idx % 4 == 0))
         else:
             yield "metamath_ansaug_raw", f"{query}\n\n{response}"
         idx += 1
@@ -595,15 +641,22 @@ def build_or_reuse_colab_corpus(
 
     t0 = time.monotonic()
     eos_id = int(tok.eos_token_id if tok.eos_token_id is not None else 0)
+    web_eos_id = eos_id
+    try:
+        vocab = tok.get_vocab() if hasattr(tok, "get_vocab") else {}
+        if isinstance(vocab, dict) and "<|endoftext|>" in vocab:
+            web_eos_id = int(vocab["<|endoftext|>"])
+    except Exception:
+        web_eos_id = eos_id
     raw_cache = corpus_dir / "_raw_cache"
     seen_row_hashes: set[bytes] = set()
     domain_stats: dict[str, dict[str, int]] = {}
 
     domain_iters = {
         "web": lambda: iter_web_docs(include_wikitext2, wiki_train_path),
-        "chat": lambda: iter_chat_docs(raw_cache),
-        "code": lambda: iter_code_docs(raw_cache),
-        "math": lambda: iter_clean_math_docs(raw_cache),
+        "chat": lambda: iter_chat_docs(raw_cache, tok=tok),
+        "code": lambda: iter_code_docs(raw_cache, tok=tok),
+        "math": lambda: iter_clean_math_docs(raw_cache, tok=tok),
     }
 
     with tempfile.TemporaryDirectory(prefix=".build_corpus_", dir=corpus_dir) as tmpdir:
@@ -618,7 +671,7 @@ def build_or_reuse_colab_corpus(
             stats = pack_domain_rows(
                 domain_iters[dom](),
                 tok=tok,
-                eos_id=eos_id,
+                eos_id=(web_eos_id if dom == "web" else eos_id),
                 out_path=dom_path,
                 target_rows=n_dom,
                 row_len=row_len,
@@ -748,10 +801,10 @@ class FlexStream:
 # ---------------------------------------------------------------------------
 
 
-def load_hf_causal_lm(model_id: str, dtype: torch.dtype) -> nn.Module:
+def load_hf_causal_lm(model_id: str, dtype: torch.dtype, trust_remote_code: bool = True) -> nn.Module:
     from transformers import AutoModelForCausalLM
 
-    kwargs: dict[str, Any] = {"attn_implementation": "sdpa"}
+    kwargs: dict[str, Any] = {"attn_implementation": "sdpa", "trust_remote_code": trust_remote_code}
     try:
         return AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype, **kwargs)
     except TypeError:
@@ -759,12 +812,15 @@ def load_hf_causal_lm(model_id: str, dtype: torch.dtype) -> nn.Module:
 
 
 def build_conversion_spec(teacher: nn.Module, a: argparse.Namespace) -> tuple[ConversionSpec, int]:
-    num_src_layers = len(teacher.model.layers)
-    coarse = num_src_layers - a.num_local_dec_layers
+    txt_cfg = getattr(teacher.config, "text_config", teacher.config)
+    num_loops = int(getattr(txt_cfg, "num_loops", 1) or 1)
+    num_src_layers = len(teacher.model.layers) * num_loops
+    req_coarse = int(getattr(a, "num_coarse_layers", 0) or 0)
+    coarse = req_coarse if req_coarse > 0 else (num_src_layers - a.num_local_dec_layers)
     if coarse < 1:
         raise ValueError(
-            f"Split needs at least 1 encoder layer (teacher has {num_src_layers}, "
-            f"--num-local-dec-layers={a.num_local_dec_layers})"
+            f"Split needs at least 1 encoder layer (teacher has {num_src_layers} logical layers, "
+            f"--num-local-dec-layers={a.num_local_dec_layers}, --num-coarse-layers={req_coarse})"
         )
     lora_enabled = a.adapt_mode == "lora"
 
@@ -874,6 +930,52 @@ def load_init_checkpoint(model: RecGenModel, ckpt_path: Path, teacher: nn.Module
     print(f"[init] warm-started weights from {ckpt_path}", flush=True)
 
 
+@torch.no_grad()
+def alias_frozen_teacher_weights(
+    m: RecGenModel,
+    teacher: nn.Module,
+    *,
+    alias_encoder_base: bool = True,
+) -> int:
+    """Zero-copy alias frozen embeddings, lm_head, and frozen coarse LoRA base weights to teacher."""
+    aliased_params = 0
+
+    def _try_alias(dst_mod: nn.Module, dst_attr: str, src_param: nn.Parameter) -> None:
+        nonlocal aliased_params
+        cur = getattr(dst_mod, dst_attr, None)
+        if not isinstance(cur, nn.Parameter) or cur.requires_grad:
+            return
+        if cur.shape == src_param.shape and cur.device == src_param.device and cur.dtype == src_param.dtype:
+            setattr(dst_mod, dst_attr, src_param)
+            aliased_params += int(src_param.numel())
+
+    _try_alias(m.enc_embed, "weight", teacher.model.embed_tokens.weight)
+    _try_alias(m.dec_embed, "weight", teacher.model.embed_tokens.weight)
+    if hasattr(teacher, "lm_head") and teacher.lm_head is not None:
+        _try_alias(m.lm_head, "weight", teacher.lm_head.weight)
+
+    if alias_encoder_base and hasattr(m.encoders[-1], "layers"):
+        enc_layers = m.encoders[-1].layers
+        src_layers = teacher.model.layers
+        if len(enc_layers) <= len(src_layers):
+            for idx, blk in enumerate(enc_layers):
+                src_blk = src_layers[idx]
+                for dst_parent, src_parent, names in (
+                    (blk.self_attn, src_blk.self_attn, ("q_proj", "k_proj", "v_proj", "o_proj")),
+                    (blk.mlp, src_blk.mlp, ("gate_proj", "up_proj", "down_proj")),
+                ):
+                    for pname in names:
+                        dmod = getattr(dst_parent, pname, None)
+                        smod = getattr(src_parent, pname, None)
+                        if dmod is None or smod is None or not hasattr(smod, "weight"):
+                            continue
+                        if isinstance(dmod, LoRALinear):
+                            _try_alias(dmod.base, "weight", smod.weight)
+                        elif isinstance(dmod, nn.Linear):
+                            _try_alias(dmod, "weight", smod.weight)
+    return aliased_params
+
+
 def convert_student(teacher: nn.Module, a: argparse.Namespace) -> tuple[RecGenModel, int]:
     spec, boundary_layer = build_conversion_spec(teacher, a)
     m, _ = convert_from_hf_causal_lm(teacher, spec)
@@ -884,9 +986,18 @@ def convert_student(teacher: nn.Module, a: argparse.Namespace) -> tuple[RecGenMo
             p.data = p.data.float()
     if a.init_from_ckpt is not None:
         load_init_checkpoint(m, a.init_from_ckpt, teacher)
+    aliased = 0
+    if getattr(a, "alias_frozen_weights", False):
+        aliased = alias_frozen_teacher_weights(
+            m, teacher, alias_encoder_base=(a.init_from_ckpt is None)
+        )
     m.set_gradient_checkpointing(a.grad_ckpt)
     n_train = sum(p.numel() for p in m.parameters() if p.requires_grad)
-    print(f"[model] embed_tokens & lm_head frozen; trainable params={n_train:,}, boundary_layer={boundary_layer}", flush=True)
+    print(
+        f"[model] embed_tokens & lm_head frozen; trainable params={n_train:,}, "
+        f"boundary_layer={boundary_layer}, aliased_frozen_params={aliased:,}",
+        flush=True,
+    )
     return m, boundary_layer
 
 
@@ -997,8 +1108,16 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
             dict(name=gname, params=params, peak=peak, lr=peak, weight_decay=wd)
         )
 
-    use_fused = m.lm_head.weight.is_cuda
-    opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
+    opt_name = getattr(a, "optimizer", "adamw")
+    if opt_name == "adamw8bit":
+        try:
+            import bitsandbytes as bnb  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError("--optimizer adamw8bit requires bitsandbytes (`pip install bitsandbytes`).") from exc
+        opt = bnb.optim.AdamW8bit(param_groups, betas=(0.9, 0.95), eps=1e-8)
+    else:
+        use_fused = m.lm_head.weight.is_cuda
+        opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
     return opt, backbone_params
 
 
@@ -1091,18 +1210,26 @@ def autocast_ctx(x: torch.Tensor, amp_dtype: torch.dtype = torch.bfloat16):
 
 @torch.no_grad()
 def teacher_targets(teacher: nn.Module, x: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
+    phys = len(teacher.model.layers)
+    target_loop = layer // phys
+    phys_idx = layer % phys
     captured: list[torch.Tensor] = []
 
     def hook(_, _inputs, output):
         h = output[0] if isinstance(output, tuple) else output
         captured.append(h[:, 3::4].contiguous())
 
-    handle = teacher.model.layers[layer].register_forward_hook(hook)
+    handle = teacher.model.layers[phys_idx].register_forward_hook(hook)
     try:
         h = teacher.model(input_ids=x, use_cache=False).last_hidden_state
     finally:
         handle.remove()
-    return h, captured[0]
+    if target_loop >= len(captured):
+        raise RuntimeError(
+            f"teacher_targets(layer={layer}): expected loop {target_loop} on physical layer {phys_idx}, "
+            f"but hook captured only {len(captured)} pass(es)."
+        )
+    return h, captured[target_loop]
 
 
 @torch.no_grad()
@@ -1467,7 +1594,10 @@ def evaluate_windows(
 
             if log_samples and tok is not None:
                 for prompt in PROMPTS:
-                    enc = tok(prompt, return_tensors="pt")
+                    try:
+                        enc = tok(prompt, return_tensors="pt", add_special_tokens=False)
+                    except TypeError:
+                        enc = tok(prompt, return_tensors="pt")
                     x = enc.input_ids.to(device) if hasattr(enc, "input_ids") else enc["input_ids"].to(device)
                     ids, _ = m.generate(
                         x,
@@ -1856,9 +1986,7 @@ def main(argv: list[str] | None = None) -> None:
     if device.type == "cuda":
         torch.cuda.manual_seed_all(a.seed)
 
-    from transformers import AutoTokenizer
-
-    tok = AutoTokenizer.from_pretrained(a.model_id)
+    tok = load_hf_tokenizer(a.model_id, trust_remote_code=a.trust_remote_code)
 
     # Resolve corpus path
     if a.local_corpus_file is not None:
@@ -1908,7 +2036,12 @@ def main(argv: list[str] | None = None) -> None:
 
     teacher_dtype = resolve_amp_dtype(device, a.amp_dtype)
     print(f"[env] device={device}, amp_dtype={teacher_dtype}", flush=True)
-    teacher = load_hf_causal_lm(a.model_id, dtype=teacher_dtype).to(device).eval().requires_grad_(False)
+    teacher = (
+        load_hf_causal_lm(a.model_id, dtype=teacher_dtype, trust_remote_code=a.trust_remote_code)
+        .to(device)
+        .eval()
+        .requires_grad_(False)
+    )
 
     model, boundary_layer = convert_student(teacher, a)
     if a.init_from_ckpt is None or a.recalibrate:

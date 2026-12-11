@@ -256,11 +256,14 @@ def apply_freeze_and_lora(
         for p in top_enc.parameters():
             p.requires_grad_(False)
 
-    # Keep top encoder output RMSNorm trainable for boundary residual gain calibration.
+    # Keep top encoder output RMSNorm (and inter-loop RMSNorm if looped) trainable for boundary gain calibration.
     if spec.unfreeze_top_norm:
         top_norm = getattr(top_enc, "norm", None)
         if isinstance(top_norm, RMSNorm):
             top_norm.weight.requires_grad_(True)
+        top_loop_norm = getattr(top_enc, "loop_norm", None)
+        if isinstance(top_loop_norm, RMSNorm):
+            top_loop_norm.weight.requires_grad_(True)
 
     if spec.freeze_embeddings:
         for p in recgen.dec_embed.parameters():
@@ -600,7 +603,12 @@ def convert_from_hf_causal_lm(
 
     hidden_size = int(txt_cfg.hidden_size)
     intermediate_size = int(getattr(txt_cfg, "intermediate_size", hidden_size * 4))
-    num_layers = int(txt_cfg.num_hidden_layers)
+    phys_layers = int(txt_cfg.num_hidden_layers)
+    num_loops = int(getattr(txt_cfg, "num_loops", 1) or 1)
+    if num_loops < 1:
+        raise ValueError(f"num_loops must be >= 1, got {num_loops}")
+    skip_loop_norm = bool(getattr(txt_cfg, "skip_loop_final_norm", False))
+    num_layers = phys_layers * num_loops
     num_heads = int(txt_cfg.num_attention_heads)
     num_kv_heads = int(getattr(txt_cfg, "num_key_value_heads", num_heads) or num_heads)
     raw_head_dim = getattr(txt_cfg, "head_dim", None)
@@ -663,11 +671,19 @@ def convert_from_hf_causal_lm(
     prefix_lengths = spec.resolve_prefix_lengths()
     L = len(spec.chunk_sizes)
 
-    def _make_blk_cfg(n_l: int, max_p: int) -> TransformerBlockConfig:
+    def _make_blk_cfg(
+        n_l: int,
+        max_p: int,
+        *,
+        physical_layers: int | None = None,
+        loop_norm_every: int | None = None,
+    ) -> TransformerBlockConfig:
         return TransformerBlockConfig(
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             num_layers=n_l,
+            physical_layers=physical_layers,
+            loop_norm_every=loop_norm_every,
             num_attention_heads=num_heads,
             num_key_value_heads=num_kv_heads,
             head_dim=head_dim,
@@ -682,7 +698,20 @@ def convert_from_hf_causal_lm(
             dropout=attn_dropout,
         )
 
-    enc_cfgs = tuple(_make_blk_cfg(n_l, max_pos) for n_l in enc_counts)
+    enc_cfgs_list: list[TransformerBlockConfig] = []
+    for i, n_l in enumerate(enc_counts):
+        if i == L - 1 and not is_hybrid and num_loops > 1 and n_l > phys_layers:
+            enc_cfgs_list.append(
+                _make_blk_cfg(
+                    n_l,
+                    max_pos,
+                    physical_layers=phys_layers,
+                    loop_norm_every=(None if skip_loop_norm else phys_layers),
+                )
+            )
+        else:
+            enc_cfgs_list.append(_make_blk_cfg(n_l, max_pos))
+    enc_cfgs = tuple(enc_cfgs_list)
     dec_cfgs = tuple(
         _make_blk_cfg(n_l, max(256, prefix_lengths[i] + spec.decoder_overlap_tokens + spec.chunk_sizes[i] + 16))
         for i, n_l in enumerate(deep_dec_counts)
@@ -735,10 +764,18 @@ def convert_from_hf_causal_lm(
         for i in range(L - 1, -1, -1):
             layer_mapping[f"dec_{i + 1}"] = []
     else:
-        layer_mapping = _compute_layer_assignments(num_layers, enc_counts, dec_counts)
-        if early_k > 0:
+        if (
+            early_k > 0
+            and (sum(enc_counts) + sum(dec_counts) > num_layers)
+            and (sum(enc_counts) + sum(deep_dec_counts) <= num_layers)
+        ):
+            layer_mapping = _compute_layer_assignments(num_layers, enc_counts, deep_dec_counts)
             layer_mapping["early_dec_1"] = list(range(early_k))
-            layer_mapping["dec_1"] = layer_mapping["dec_1"][early_k:]
+        else:
+            layer_mapping = _compute_layer_assignments(num_layers, enc_counts, dec_counts)
+            if early_k > 0:
+                layer_mapping["early_dec_1"] = list(range(early_k))
+                layer_mapping["dec_1"] = layer_mapping["dec_1"][early_k:]
 
     with torch.no_grad():
         recgen.dec_embed.weight.copy_(inner.embed_tokens.weight)
@@ -748,18 +785,22 @@ def convert_from_hf_causal_lm(
             _copy_hf_final_norm(recgen.final_norm, inner.norm)
 
         if not is_hybrid:
+            src_phys = len(inner.layers)
             for lvl_idx in range(L):
                 enc_stack: CausalTransformerStack = recgen.encoders[lvl_idx]  # type: ignore[assignment]
-                for dst_i, src_i in enumerate(layer_mapping[f"enc_{lvl_idx + 1}"]):
-                    _copy_hf_decoder_layer(enc_stack.layers[dst_i], inner.layers[src_i])
+                enc_indices = layer_mapping[f"enc_{lvl_idx + 1}"][: len(enc_stack.layers)]
+                for dst_i, src_i in enumerate(enc_indices):
+                    _copy_hf_decoder_layer(enc_stack.layers[dst_i], inner.layers[src_i % src_phys])
+                if enc_stack.loop_norm is not None and hasattr(inner, "norm") and hasattr(inner.norm, "weight"):
+                    _copy_hf_final_norm(enc_stack.loop_norm, inner.norm)
 
                 dec_stack: CausalTransformerStack = recgen.decoders[lvl_idx]  # type: ignore[assignment]
                 for dst_i, src_i in enumerate(layer_mapping[f"dec_{lvl_idx + 1}"]):
-                    _copy_hf_decoder_layer(dec_stack.layers[dst_i], inner.layers[src_i])
+                    _copy_hf_decoder_layer(dec_stack.layers[dst_i], inner.layers[src_i % src_phys])
 
             if early_k > 0 and recgen.early_token_decoder is not None:
                 for dst_i, src_i in enumerate(layer_mapping["early_dec_1"]):
-                    _copy_hf_decoder_layer(recgen.early_token_decoder.layers[dst_i], inner.layers[src_i])
+                    _copy_hf_decoder_layer(recgen.early_token_decoder.layers[dst_i], inner.layers[src_i % src_phys])
 
     recgen.init_bridges_manifold_preserving(boundary_biased=spec.boundary_biased_chunker)
     lora_wrapped, moe_frozen = apply_freeze_and_lora(recgen, spec)
@@ -786,9 +827,11 @@ def inspect_hf_model(model_dir_or_config: str | Path | dict[str, Any]) -> dict[s
     txt = raw.get("text_config", raw)
     model_type = str(txt.get("model_type", raw.get("model_type", "unknown")))
     layer_types: list[str] = txt.get("layer_types") or []
-    num_layers = int(txt["num_hidden_layers"])
+    phys_layers = int(txt["num_hidden_layers"])
+    num_loops = int(txt.get("num_loops", 1) or 1)
+    num_layers = phys_layers * num_loops
     num_full_attn = (
-        sum(1 for t in layer_types if t == "full_attention") if layer_types else num_layers
+        sum(1 for t in layer_types if t == "full_attention") * num_loops if layer_types else num_layers
     )
     num_linear_attn = num_layers - num_full_attn
     is_hybrid = num_linear_attn > 0 or "moe" in model_type.lower()
@@ -810,7 +853,9 @@ def inspect_hf_model(model_dir_or_config: str | Path | dict[str, Any]) -> dict[s
         "model_type": model_type,
         "architectures": raw.get("architectures", []),
         "hidden_size": int(txt["hidden_size"]),
-        "num_hidden_layers": num_layers,
+        "num_hidden_layers": phys_layers,
+        "num_loops": num_loops,
+        "logical_num_layers": num_layers,
         "num_full_attention_layers": num_full_attn,
         "num_linear_attention_layers": num_linear_attn,
         "num_attention_heads": int(txt["num_attention_heads"]),

@@ -381,6 +381,9 @@ class SwiGLUMLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+_UNSET_WINDOW: Any = object()
+
+
 class TransformerBlock(nn.Module):
     """Pre-RMSNorm causal Transformer decoder block."""
 
@@ -398,10 +401,12 @@ class TransformerBlock(nn.Module):
         rope: RotaryEmbedding,
         layer_cache: LayerKVCache | None = None,
         use_cache: bool = False,
+        sliding_window: Any = _UNSET_WINDOW,
     ) -> torch.Tensor:
+        win = self.sliding_window if sliding_window is _UNSET_WINDOW else sliding_window
         h = x + self.self_attn(
             self.input_layernorm(x), rope=rope, layer_cache=layer_cache, use_cache=use_cache,
-            sliding_window=self.sliding_window,
+            sliding_window=win,
         )
         return h + self.mlp(self.post_attention_layernorm(h))
 
@@ -412,7 +417,13 @@ class CausalTransformerStack(nn.Module):
     def __init__(self, cfg: TransformerBlockConfig, with_final_norm: bool = True) -> None:
         super().__init__()
         self.cfg = cfg
-        self.layers = nn.ModuleList([TransformerBlock(cfg, cfg.window_for_layer(i)) for i in range(cfg.num_layers)])
+        phys = cfg.effective_physical_layers
+        self.layers = nn.ModuleList([TransformerBlock(cfg, cfg.window_for_layer(i)) for i in range(phys)])
+        self.loop_norm = (
+            RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+            if cfg.loop_norm_every is not None
+            else None
+        )
         self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps) if with_final_norm else nn.Identity()
         self.rope = RotaryEmbedding(
             rotary_dim=cfg.rotary_dim,
@@ -509,22 +520,35 @@ class CausalTransformerStack(nn.Module):
 
         h = x
         taps = {}
-        for idx, layer in enumerate(self.layers):
+        phys = self.cfg.effective_physical_layers
+        loop_every = self.cfg.loop_norm_every
+        for idx in range(self.cfg.num_layers):
+            layer = self.layers[idx % phys]
+            win = self.cfg.window_for_layer(idx)
             layer_cache = cache.layers[idx] if (use_cache and cache is not None) else None
             if self.gradient_checkpointing and self.training and not use_cache:
                 h = checkpoint(
-                    lambda inp, _layer=layer: _layer(inp, self.rope, None, False),
+                    lambda inp, _layer=layer, _win=win: _layer(
+                        inp, self.rope, None, False, sliding_window=_win
+                    ),
                     h,
                     use_reentrant=False,
                 )
             else:
-                h = layer(h, rope=self.rope, layer_cache=layer_cache, use_cache=use_cache)
+                h = layer(
+                    h, rope=self.rope, layer_cache=layer_cache, use_cache=use_cache, sliding_window=win
+                )
+            if self.loop_norm is not None and loop_every is not None:
+                if (idx + 1) % loop_every == 0 and (idx + 1) < self.cfg.num_layers:
+                    h = self.loop_norm(h)
             if return_taps and idx in tap_layers:
                 taps[idx] = h
 
         h = self.norm(h)
         if return_taps and tap_layers:
-            taps[len(self.layers) - 1] = h
+            last_idx = self.cfg.num_layers - 1
+            if last_idx in tap_layers:
+                taps[last_idx] = h
             return h, (cache if use_cache else None), [taps[i] for i in tap_layers]
         return h, (cache if use_cache else None)
 

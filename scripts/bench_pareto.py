@@ -74,9 +74,14 @@ class ModelSpec:
 def load_hf_model(source: str) -> torch.nn.Module:
     from transformers import AutoModelForCausalLM
 
-    return AutoModelForCausalLM.from_pretrained(
-        source, dtype=torch.bfloat16, attn_implementation="sdpa"
-    ).eval()
+    try:
+        return AutoModelForCausalLM.from_pretrained(
+            source, dtype=torch.bfloat16, attn_implementation="sdpa", trust_remote_code=True
+        ).eval()
+    except TypeError:
+        return AutoModelForCausalLM.from_pretrained(
+            source, torch_dtype=torch.bfloat16, attn_implementation="sdpa", trust_remote_code=True
+        ).eval()
 
 
 def make_recgen(config: RecGenConfig) -> RecGenModel:

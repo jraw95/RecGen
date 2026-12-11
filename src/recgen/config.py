@@ -39,6 +39,8 @@ class TransformerBlockConfig:
     dropout: float = 0.0
     sliding_window: int | None = None
     global_layer_indices: tuple[int, ...] = ()
+    physical_layers: int | None = None
+    loop_norm_every: int | None = None
 
     def __post_init__(self) -> None:
         if self.sliding_window is not None and (type(self.sliding_window) is not int or self.sliding_window < 1):
@@ -49,6 +51,14 @@ class TransformerBlockConfig:
                 f"hidden_size ({self.hidden_size}), intermediate_size ({self.intermediate_size}), "
                 f"and num_layers ({self.num_layers}) must be positive"
             )
+        if self.physical_layers is not None:
+            if type(self.physical_layers) is not int or not (1 <= self.physical_layers <= self.num_layers):
+                raise ValueError(
+                    f"physical_layers ({self.physical_layers}) must be an int in [1, {self.num_layers}]"
+                )
+        if self.loop_norm_every is not None:
+            if type(self.loop_norm_every) is not int or self.loop_norm_every < 1:
+                raise ValueError(f"loop_norm_every ({self.loop_norm_every}) must be a positive integer")
         if self.num_attention_heads <= 0 or self.num_key_value_heads <= 0:
             raise ValueError(
                 f"num_attention_heads ({self.num_attention_heads}) and "
@@ -75,6 +85,10 @@ class TransformerBlockConfig:
                 f"head_dim={self.head_dim} with partial_rotary_factor={self.partial_rotary_factor} "
                 f"yields rotary_dim={self.rotary_dim} < 2"
             )
+
+    @property
+    def effective_physical_layers(self) -> int:
+        return self.num_layers if self.physical_layers is None else self.physical_layers
 
     @property
     def rotary_dim(self) -> int:

@@ -137,9 +137,16 @@ def main() -> None:
     print(f"[eval] device={device} ({gpu_name}), torch={torch.__version__}", flush=True)
 
     t0 = time.perf_counter()
-    tokenizer = AutoTokenizer.from_pretrained(args.model_id)
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.model_id,
+            use_fast=("nanbeige" not in args.model_id.lower()),
+            trust_remote_code=True,
+        )
+    except Exception:
+        tokenizer = AutoTokenizer.from_pretrained(args.model_id, use_fast=False, trust_remote_code=True)
     stock = AutoModelForCausalLM.from_pretrained(
-        args.model_id, torch_dtype=torch.bfloat16, attn_implementation="sdpa"
+        args.model_id, torch_dtype=torch.bfloat16, attn_implementation="sdpa", trust_remote_code=True
     ).to(device).eval()
     recgen = restore_and_load_recgen(args.ckpt, args.config, stock).to(device)
     print(f"[eval] loaded models in {time.perf_counter() - t0:.1f}s", flush=True)

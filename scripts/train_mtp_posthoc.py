@@ -385,9 +385,13 @@ def load_hf_embeddings(model_dir: str, dtype: torch.dtype) -> tuple[torch.Tensor
     from transformers import AutoModelForCausalLM
 
     try:
-        hf = AutoModelForCausalLM.from_pretrained(model_dir, dtype=dtype, attn_implementation="sdpa")
+        hf = AutoModelForCausalLM.from_pretrained(
+            model_dir, dtype=dtype, attn_implementation="sdpa", trust_remote_code=True
+        )
     except TypeError:
-        hf = AutoModelForCausalLM.from_pretrained(model_dir, torch_dtype=dtype, attn_implementation="sdpa")
+        hf = AutoModelForCausalLM.from_pretrained(
+            model_dir, torch_dtype=dtype, attn_implementation="sdpa", trust_remote_code=True
+        )
     try:
         emb_w = hf.model.embed_tokens.weight.detach().to(device="cpu", dtype=dtype).clone()
         head_w = hf.lm_head.weight.detach().to(device="cpu", dtype=dtype).clone()

@@ -280,7 +280,7 @@ def _continuation_attention(q, k, v, window, dropout):
             out = _split_flash_attention(q, k, v)
             if out is not None:
                 return out
-        if q.is_cuda:
+        if q.is_cuda and not torch.compiler.is_compiling():
             try:
                 mask = _band_mask(n, m, min(window or m, m), q.device)
                 return _compiled_flex()(q, k, v, block_mask=mask, enable_gqa=gqa)

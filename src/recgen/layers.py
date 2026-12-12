@@ -668,7 +668,7 @@ class CausalTransformerStack(nn.Module):
                 h = checkpoint(
                     lambda inp, _layer=layer, _win=win, _trim=trim: _layer(
                         inp, self.rope, None, False, sliding_window=_win,
-                        position_ids=position_ids, rope_cache=rope_cache, query_slice=_trim
+                        position_ids=position_ids, rope_cache=None, query_slice=_trim
                     ),
                     h,
                     use_reentrant=False,

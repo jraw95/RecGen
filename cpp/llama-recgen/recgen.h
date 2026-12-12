@@ -31,7 +31,7 @@ struct file {
 struct stack {
     struct layer { tensor k, v; int window; };
     std::string name;
-    int count, physical, dim, heads, kv_heads, width, rotary, loop;
+    int count, physical, dim, heads, kv_heads, width, rotary, loop, row_limit;
     float theta, eps;
     std::vector<layer> layers;
     stack(const file & f, ggml_context * ctx, const std::string & name, int capacity, ggml_type type, int batch = 1);
@@ -53,12 +53,13 @@ class runtime {
     ggml_backend_buffer_ptr weights, host_embedding;
     ggml_context_ptr state;
     ggml_backend_buffer_ptr memory;
-    tensor embed, top;
+    tensor embed, top, local_cache;
     tokens taps;
     std::vector<tensor> hidden;
     int last = -1, active = 0, committed = 0;
     using decode_key = std::tuple<int, int, int, int, bool>;
     std::map<decode_key, std::unique_ptr<graph>> decoders;
+    std::map<std::pair<int, bool>, std::unique_ptr<graph>> proposers;
     std::unique_ptr<graph> single, prefill;
     float eps;
 public:
@@ -66,9 +67,11 @@ public:
     stack enc, early, dec;
     int position = 0;
     size_t weight_bytes = 0, host_bytes = 0, graph_builds = 0, graph_runs = 0, readback_bytes = 0;
+    int max_splits = 0;
+    size_t local_capacity_bytes() const { return ggml_nbytes(local_cache); }
     const char * device_name() const { return ggml_backend_name(backend.get()); }
     runtime(const file & f, int capacity, int threads, const std::string & device,
-            ggml_type kv_type = GGML_TYPE_F16, int batch = 64, bool cpu_embd = false);
+            ggml_type kv_type = GGML_TYPE_F16, int batch = 256, bool cpu_embd = false);
     ~runtime();
     void commit(const tokens & block);
     void commit_batch(const tokens & blocks);

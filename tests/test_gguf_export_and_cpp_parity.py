@@ -145,7 +145,8 @@ class GGUFParity(unittest.TestCase):
             self.assertEqual(types["output_norm.weight"], "F32")
             for layer in (0, 1):
                 for proj in ("self_attn.q_proj", "mlp.down_proj"):
-                    self.assertEqual(types[f"early.{layer}.{proj}.weight"], "Q8_0")
+                    self.assertEqual(types[f"early.{layer}.{proj}.weight"],
+                                     "Q5_K" if fmt == "q4_k_m" else "Q8_0")
             for stack in ("enc", "dec"):
                 self.assertEqual(types[f"{stack}.1.mlp.down_proj.weight"],
                                  {"q4_k_m": "Q4_K", "q4_k_pro": "Q5_K", "q8_0": "Q8_0"}[fmt])
@@ -190,8 +191,10 @@ class GGUFParity(unittest.TestCase):
                 self.assertEqual(ids, expected)
                 print(dtype, "KV vs f32, max_abs_diff", np.max(np.abs(scores - reference)))
                 np.testing.assert_allclose(scores, reference, atol=tol, rtol=0)
-                for key in ("coarse_kv_bytes", "coarse_capacity_bytes", "local_kv_bytes"):
+                for key in ("coarse_kv_bytes", "coarse_capacity_bytes"):
                     self.assertEqual(int(stats[key]), int(base[key]) * size / 4)
+                for key in ("local_kv_bytes", "local_capacity_bytes"):
+                    self.assertEqual(int(stats[key]), int(base[key]) // (1 if dtype == "f32" else 2))
                 self.assertEqual(int(stats["host_embedding_bytes"]), 128 * 128 * 4)
                 for mtp in ((), ("--mtp",)):
                     out, counts = run(*args, *flags, *mtp, "--device", "CPU")
@@ -201,6 +204,108 @@ class GGUFParity(unittest.TestCase):
         self.assertEqual(list(map(int, default.split(b","))), expected)
         self.assertEqual(int(stats["local_kv_bytes"]), int(base["local_kv_bytes"]) // 2)
         self.assertEqual(int(stats["readback_bytes"]), 15 * 4)
+
+    def test_power_of_two_prefill_and_tokens_file(self):
+        path = export_recgen_to_gguf(toy(dim=64), self.root / "buckets.gguf")
+        prompt = [(i * 13 + 7) % 128 for i in range(4 * 1024)]
+        args = ("--model", path, "--ctx-chunks", 1027, "--threads", 2, "--bench")
+        source = self.root / "tokens.txt"
+        # Exceed the per-argument size limit without scoring a large context in CI.
+        source.write_text(" " * 131072 + ",\n".join(" ".join(map(str, prompt[i:i + 8]))
+                                                  for i in range(0, len(prompt), 8)) + "\n")
+        file_args = (*args, "--tokens-file", source)
+        _, pre = run(*file_args, "--n-predict", 0)
+        self.assertEqual(int(pre["graph_runs"]), 4)
+        self.assertEqual(int(pre["graph_builds"]), 3)
+        ids, _ = run(*file_args, "--n-predict", 8)
+        reference, _ = run(*args, "--tokens", ",".join(map(str, prompt)),
+                           "--batch-chunks", 1, "--n-predict", 8)
+        self.assertEqual(ids, reference)
+        for invalid in ("", "4,-1", "5,128", "4,5oops"):
+            source.write_text(invalid)
+            with self.assertRaises(AssertionError):
+                run(*file_args, "--n-predict", 0)
+
+    def test_host_embedding_single_split(self):
+        model = toy(3)
+        for fmt in ("f32", "f16", "bf16", "q8_0", "q4_k_m"):
+            with self.subTest(fmt=fmt):
+                path = self.root / f"{fmt}.gguf"
+                if fmt == "q4_k_m":
+                    run("--quantize", self.root / "f16.gguf", path, fmt)
+                else:
+                    export_recgen_to_gguf(model, path, outtype=fmt)
+                args = (path, list(range(10)), 12, "--threads", 2, "--mtp")
+                expected, reference, _ = self.decode(*args)
+                ids, scores, stats = self.decode(*args, "--cpu-embd")
+                self.assertEqual(ids, expected)
+                self.assertLess(np.max(np.abs(scores - reference)), 1e-6)
+                self.assertEqual(int(stats["max_splits"]), 1)
+                self.assertGreater(int(stats["host_embedding_bytes"]), 0)
+
+    def test_suffix_draft_accept_and_rollback_without_mtp(self):
+        model = toy(dim=64)
+        path = export_recgen_to_gguf(model, self.root / "suffix.gguf")
+        for offset in range(4):
+            prompt = ([5, 6, 7, 8] * 4)[:12 + offset]
+            args = (path, prompt, 16, "--threads", 2)
+            expected, reference, _ = self.decode(*args)
+            ids, scores, stats = self.decode(*args, "--suffix-draft")
+            self.assertEqual(ids, expected)
+            np.testing.assert_allclose(scores, reference, atol=1e-5, rtol=0)
+            if offset < 3:
+                self.assertGreater(int(stats["suffix_proposed"]), int(stats["suffix_accepted"]))
+        args = ("--model", path, "--tokens", "0,0,9,7,0,0", "--n-predict", 96,
+                "--bench", "--cpu-embd", "--threads", 2)
+        plain, base = run(*args)
+        drafted, stats = run(*args, "--suffix-draft")
+        self.assertEqual(drafted, plain)
+        self.assertGreater(int(stats["suffix_accepted"]), 0)
+        self.assertGreater(int(stats["suffix_proposed"]), int(stats["suffix_accepted"]))
+        self.assertLess(int(stats["graph_runs"]), int(base["graph_runs"]))
+        self.assertEqual(int(stats["mtp_proposed"]), 0)
+        sampling = ("--temp", "0.7", "--top-k", 8, "--top-p", "0.8", "--seed", 5)
+        self.assertEqual(run(*args, *sampling, "--suffix-draft")[0], run(*args, *sampling)[0])
+
+    def test_stdio_committed_prefix_and_divergence(self):
+        (self.root / "tokenizer.json").write_text(json.dumps({
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2, "c": 3},
+                      "merges": [["a", "b"]]}, "added_tokens": [],
+        }))
+        path = export_recgen_to_gguf(toy(dim=64), self.root / "stdio.gguf", base_model=self.root)
+        args = [str(BINARY), "--model", str(path), "--serve-stdio", "--bench", "--device", "CPU",
+                "--threads", "2", "--cpu-embd", "--suffix-draft", "--ctx-chunks", "300"]
+
+        def serve(requests):
+            lines = "".join(f"{n} 0 0 1 0 {s.encode().hex()}\n" for s, n in requests)
+            result = subprocess.run(args, input=lines + "QUIT\n", capture_output=True, env=CPU,
+                                    check=True, text=True, timeout=60)
+            responses, pieces = [], []
+            for line in result.stdout.splitlines():
+                self.assertFalse(line.startswith("ERR"), line)
+                if line.startswith("T "):
+                    pieces.append(line[2:])
+                if line.startswith("DONE "):
+                    responses.append((pieces, line.split()[3:5]))
+                    pieces = []
+            self.assertEqual(len(responses), len(requests))
+            return responses, list(map(int, re.findall(r"reused_chunks=(\d+)", result.stderr)))
+
+        prefix = "ac" * 520
+        requests = [(prefix, 1), (prefix + "c", 2), (prefix + "ccccc", 6),
+                    (prefix[:-8] + "cccccccc", 5), ("acacacac", 6)]
+        warm, reuse = serve(requests)
+        self.assertEqual(reuse, [0, 260, 260, 0, 0])
+        self.assertEqual(warm, [serve([req])[0][0] for req in requests])
+        self.assertTrue(any(parts for parts, _ in warm))
+
+        model = toy(dim=64)
+        with torch.no_grad():
+            model.lm_head.weight.zero_()
+        export_recgen_to_gguf(model, path, base_model=self.root)
+        generated, reuse = serve([("cccc", 4), ("ccccaaaac", 3)])
+        self.assertEqual(reuse, [0, 2])
+        self.assertEqual(generated[1], serve([("ccccaaaac", 3)])[0][0])
 
     def test_seeded_top_k_top_p_matches_full_logits(self):
         path = export_recgen_to_gguf(toy(3, dim=128), self.root / "sampling.gguf")

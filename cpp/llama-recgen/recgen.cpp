@@ -76,8 +76,11 @@ static ggml_type target_type(tensor t, const string & format) {
     if (ggml_n_dims(t) != 2 || !(vocab || body || early || mtp) || t->ne[0] % 32) {
         return t->type;
     }
-    if (format == "q8_0" || early || t->ne[0] % 256) {
+    if (format == "q8_0" || (early && format == "q4_k_pro") || t->ne[0] % 256) {
         return GGML_TYPE_Q8_0;
+    }
+    if (early) {
+        return GGML_TYPE_Q5_K;
     }
     if (vocab) {
         return GGML_TYPE_Q6_K;
@@ -148,13 +151,24 @@ void file::quantize(const string & output, const string & format) const {
     out.close();
 }
 
+// Match FATTN_KQ_STRIDE without including backend-specific headers.
+static constexpr int kv_stride = 256;
+
 static int padded(int64_t length) {
-    check(length > 0 && length <= INT32_MAX - 255, "Invalid KV length");
-    return GGML_PAD(length, 256);
+    check(length > 0 && length <= INT32_MAX - kv_stride + 1, "Invalid KV length");
+    return GGML_PAD(length, kv_stride);
+}
+
+static int bucket_size(int length, int capacity) {
+    int64_t size = kv_stride;
+    while (size < length) {
+        size *= 2;
+    }
+    return std::min<int64_t>(size, padded(capacity));
 }
 
 stack::stack(const file & f, ggml_context * ctx, const string & label, int capacity, ggml_type type, int batch) :
-        name(label) {
+        name(label), row_limit(capacity) {
     string key = label == "enc" ? "encoder_" : "decoder_";
     count = f.integer(label == "early" ? "early_token_layers" : key + "n_layer");
     physical = f.integer(label == "early" ? "early_n_layer_phys" : key + "n_layer_phys");
@@ -184,11 +198,13 @@ stack::stack(const file & f, ggml_context * ctx, const string & label, int capac
     check(batch > 0, "Invalid batch size");
     for (int i = 0; i < count; ++i) {
         int win = std::find(globals.begin(), globals.end(), i) == globals.end() ? window : 0;
-        // Keep W-1 old rows until every query in the new batch has attended.
-        int length = capacity;
-        if (label == "enc") {
-            length = padded(win ? std::min<int64_t>(capacity, int64_t(win) + batch - 1) : capacity);
+        if (label != "enc") {
+            // Both local stacks share one allocation after backend selection.
+            layers.push_back({nullptr, nullptr, win});
+            continue;
         }
+        // Keep W-1 old rows until every query in the new batch has attended.
+        int length = padded(win ? std::min<int64_t>(capacity, int64_t(win) + batch - 1) : capacity);
         // Flatten heads in storage so ROPE -> VIEW -> SET_ROWS stays consecutive.
         auto k = ggml_new_tensor_2d(ctx, type, int64_t(width) * kv_heads, length);
         layers.push_back({k, ggml_dup_tensor(ctx, k), win});
@@ -235,8 +251,8 @@ runtime::runtime(const file & model, int limit, int threads, const string & devi
     eps(f.real("eps")), chunk(f.integer("chunk_size")), overlap(f.integer("decoder_overlap_width")),
     prefix(f.integer("converter_prefix_len")), vocab(f.integer("vocab_size")), drafts(f.integer("mtp_draft_steps")),
     capacity(limit), batch_chunks(std::min(limit, batch)), enc(f, state.get(), "enc", limit, kv_type, batch_chunks),
-    early(f, state.get(), "early", overlap + chunk - 1, kv_type),
-    dec(f, state.get(), "dec", prefix + overlap + chunk - 1, kv_type) {
+    early(f, state.get(), "early", overlap + chunk - 1, GGML_TYPE_F16),
+    dec(f, state.get(), "dec", prefix + overlap + chunk - 1, GGML_TYPE_F16) {
     check((taps.empty() || prefix % taps.size() == 0) && chunk >= 2 && overlap <= 1 && prefix && vocab && drafts < chunk && drafts <= 3,
           "Invalid chunk or vocabulary dimensions");
     backend.reset(select_backend(device));
@@ -246,6 +262,27 @@ runtime::runtime(const file & model, int limit, int threads, const string & devi
         cpu.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
         check(bool(cpu), "CPU fallback unavailable");
     }
+    // Keep the explicit CPU F32 reference path. Local GPU attention always uses F16.
+    const auto local_type = !cpu && kv_type == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_F16;
+    const int64_t width = int64_t(dec.width) * dec.kv_heads;
+    const int64_t live = 2LL * early.count * early.row_limit + 2LL * dec.count * dec.row_limit;
+    // SET_ROWS only writes live slots. Each attention view can read a full stride
+    // because its causal mask hides all following slots and the shared zero tail.
+    local_cache = ggml_new_tensor_2d(state.get(), local_type, width, live + padded(dec.row_limit) - dec.row_limit);
+    size_t offset = 0;
+    auto allocate_local = [&](stack & s) {
+        auto view = [&]() {
+            auto t = ggml_view_2d(state.get(), local_cache, width, padded(s.row_limit), local_cache->nb[1], offset);
+            offset += s.row_limit * local_cache->nb[1];
+            return t;
+        };
+        for (auto & slot : s.layers) {
+            slot.k = view();
+            slot.v = view();
+        }
+    };
+    allocate_local(early);
+    allocate_local(dec);
     auto host = cpu ? cpu.get() : backend.get();
     auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(host));
     auto set_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
@@ -255,13 +292,9 @@ runtime::runtime(const file & model, int limit, int threads, const string & devi
     }
     if (cpu_embd) {
         auto table = f.find("token_embd.weight");
-        auto pinned = ggml_backend_dev_host_buffer_type(dev);
-        if (pinned && ggml_backend_supports_buft(host, pinned)) {
-            host_embedding.reset(ggml_backend_buft_alloc_buffer_n(pinned, &table, 1));
-        }
-        if (!host_embedding) {
-            host_embedding.reset(ggml_backend_buft_alloc_buffer_n(ggml_backend_cpu_buffer_type(), &table, 1));
-        }
+        check(table->ne[1] == vocab && (table->type == GGML_TYPE_F32 || ggml_get_type_traits(table->type)->to_float),
+              "Incompatible host embedding");
+        host_embedding.reset(ggml_backend_buft_alloc_buffer_n(ggml_backend_cpu_buffer_type(), &table, 1));
         check(bool(host_embedding), "Failed to allocate host embedding");
         ggml_backend_buffer_set_usage(host_embedding.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         host_bytes = ggml_nbytes(table);
@@ -305,7 +338,39 @@ class graph {
     ggml_context_ptr ctx;
     ggml_cgraph * gf;
     ggml_backend_sched_ptr sched;
-    tensor ids = nullptr, previous = nullptr, selected = nullptr;
+    struct lookup {
+        tensor table = nullptr, data = nullptr;
+        vector<float> staging;
+
+        void upload(ggml_backend_t backend, const int32_t * tokens, size_t count) {
+            if (!data) {
+                return;
+            }
+            if (!table) {
+                check(count == size_t(data->ne[0]), "Unexpected token count");
+                ggml_backend_tensor_set_async(backend, data, tokens, 0, ggml_nbytes(data));
+                return;
+            }
+            check(count == size_t(data->ne[1]), "Unexpected embedding count");
+            auto convert = ggml_get_type_traits(table->type)->to_float;
+            staging.resize(ggml_nelements(data));
+            for (size_t i = 0; i < count; ++i) {
+                if (tokens[i] < 0 || tokens[i] >= table->ne[1]) {
+                    throw std::invalid_argument("Token outside embedding table");
+                }
+                auto src = static_cast<const char *>(table->data) + tokens[i] * table->nb[1];
+                auto dst = staging.data() + i * table->ne[0];
+                if (table->type == GGML_TYPE_F32) {
+                    std::memcpy(dst, src, table->nb[1]);
+                } else {
+                    convert(src, dst, table->ne[0]);
+                }
+            }
+            ggml_backend_tensor_set_async(backend, data, staging.data(), 0, ggml_nbytes(data));
+        }
+    };
+    lookup ids, previous;
+    tensor selected = nullptr;
     tensor proposals = nullptr, indices = nullptr, scores = nullptr, tie_scores = nullptr;
     prediction result;
     struct attention {
@@ -316,12 +381,12 @@ class graph {
         vector<int64_t> slots;
         vector<ggml_fp16_t> values;
 
-        void upload(int position) {
+        void upload(ggml_backend_t backend, int position) {
             const int start = coarse ? position : past;
             const int n = pos->ne[0], length = mask->ne[0];
             positions.resize(n);
             slots.resize(n);
-            values.assign(size_t(length) * n, ggml_fp32_to_fp16(-INFINITY));
+            values.assign(ggml_nelements(mask), ggml_fp32_to_fp16(-INFINITY));
             std::iota(positions.begin(), positions.end(), start);
             for (int i = 0; i < n; ++i) {
                 slots[i] = positions[i] % capacity;
@@ -333,19 +398,22 @@ class graph {
                 std::fill_n(row + first, span, 0);
                 std::fill_n(row, count - span, 0);
             }
-            ggml_backend_tensor_set(pos, positions.data(), 0, ggml_nbytes(pos));
-            ggml_backend_tensor_set(rows, slots.data(), 0, ggml_nbytes(rows));
-            ggml_backend_tensor_set(mask, values.data(), 0, ggml_nbytes(mask));
+            if (mask->ne[2] == 2) {
+                std::copy_n(values.begin(), size_t(length) * n, values.begin() + size_t(length) * n);
+            }
+            ggml_backend_tensor_set_async(backend, pos, positions.data(), 0, ggml_nbytes(pos));
+            ggml_backend_tensor_set_async(backend, rows, slots.data(), 0, ggml_nbytes(rows));
+            ggml_backend_tensor_set_async(backend, mask, values.data(), 0, ggml_nbytes(mask));
         }
     };
     vector<attention> inputs;
     bool initialized = false;
 
-    tensor input(ggml_type type, int columns, int rows = 1, bool host = false) {
-        auto x = ggml_new_tensor_2d(c, type, columns, rows);
+    tensor input(ggml_type type, int columns, int rows = 1, int heads = 1) {
+        auto x = ggml_new_tensor_3d(c, type, columns, rows, heads);
         ggml_set_input(x);
         ggml_set_output(x); // preserve static masks and positions between executions
-        ggml_backend_sched_set_tensor_backend(sched.get(), x, host && r.cpu ? r.cpu.get() : r.backend.get());
+        ggml_backend_sched_set_tensor_backend(sched.get(), x, r.backend.get());
         return x;
     }
 
@@ -373,15 +441,17 @@ class graph {
         if (r.last < 0) {
             return f.find(r.overlap ? "start_overlap_embed" : "mtp.start_emb");
         }
-        if (!previous) {
-            previous = input(GGML_TYPE_I32, 1, 1, r.embed->buffer == r.host_embedding.get());
-        }
-        return ggml_get_rows(c, r.embed, previous);
+        return rows(previous, r.embed, 1);
     }
 
-    tensor rows(tensor table, int n) {
-        ids = input(GGML_TYPE_I32, n, 1, table->buffer == r.host_embedding.get());
-        return ggml_get_rows(c, table, ids);
+    tensor rows(lookup & source, tensor table, int n) {
+        if (table->buffer == r.host_embedding.get()) {
+            source.table = table;
+            source.data = input(GGML_TYPE_F32, table->ne[0], n);
+            return source.data;
+        }
+        source.data = input(GGML_TYPE_I32, n);
+        return ggml_get_rows(c, table, source.data);
     }
 
     tensor linear(tensor x, const string & name) {
@@ -440,11 +510,20 @@ class graph {
             auto & slot = s.layers[i];
             if (!masks.count(slot.window)) {
                 int cap = slot.k->ne[1];
-                int length = coarse ? std::min(padded(past + n), cap) : past + n;
-                check(n <= cap && length <= cap, "KV overflow");
+                int length = coarse ? std::min(bucket, cap) : cap;
+                check(n <= cap && past + n <= s.row_limit, "KV overflow");
+                int mask_heads = 1;
+#if defined(GGML_USE_HIP)
+                // RDNA dispatches one-row F16 GQA to tile with a shared mask.
+                // Two identical head masks select vec. Keep shared masks for WMMA batches.
+                if (!coarse && r.cpu && n == 1 && s.heads % 2 == 0 && s.heads > s.kv_heads &&
+                        (s.width == 64 || s.width == 128 || s.width == 256)) {
+                    mask_heads = 2;
+                }
+#endif
                 masks[slot.window] = inputs.size();
                 inputs.push_back({input(GGML_TYPE_I32, n), input(GGML_TYPE_I64, n),
-                                  input(GGML_TYPE_F16, length, n), past, cap, slot.window, coarse, {}, {}, {}});
+                                  input(GGML_TYPE_F16, length, n, mask_heads), past, cap, slot.window, coarse, {}, {}, {}});
             }
             const auto & att = inputs[masks.at(slot.window)];
             string layer = s.name + "." + to_string(i % s.physical);
@@ -496,7 +575,7 @@ class graph {
         return x;
     }
 
-    tensor draft(int count, tensor e) {
+    void draft(int count, tensor e) {
         auto z = latent(r.top);
         tensor batch = nullptr;
         for (int i = 0; i < count; ++i) {
@@ -509,7 +588,6 @@ class graph {
         // CPU argmax resolves ties to the last index. Top-1 retains the first.
         proposals = r.cpu ? ggml_argmax(c, logits) : ggml_reshape_1d(c, ggml_top_k(c, logits, 1), count);
         output(proposals);
-        return ggml_get_rows(c, r.embed, proposals);
     }
 
     ggml_context * c;
@@ -517,14 +595,14 @@ public:
     const int chunks, bucket;
     explicit graph(runtime & model, int n = 0) : r(model), f(model.f),
         ctx(ggml_init({8 << 20, nullptr, true})), gf(ggml_new_graph_custom(ctx.get(), 8192, false)),
-        c(ctx.get()), chunks(n), bucket(n ? padded(r.position + n) : 0) {
+        c(ctx.get()), chunks(n), bucket(n ? bucket_size(r.position + n, r.capacity) : 0) {
         ggml_backend_t backends[] = {r.backend.get(), r.cpu.get()};
         sched.reset(ggml_backend_sched_new(backends, nullptr, r.cpu ? 2 : 1, ggml_graph_size(gf), false, false));
         ++r.graph_builds;
     }
 
     void build_commit() {
-        auto x = rows(f.find("token_embd.weight"), chunks * r.chunk);
+        auto x = rows(ids, f.find("token_embd.weight"), chunks * r.chunk);
         x = ggml_reshape_2d(c, x, ggml_nelements(x) / chunks, chunks);
         if (f.find("chunker.proj.weight", false)) {
             x = norm(x, "chunker.in_norm", r.eps);
@@ -533,17 +611,22 @@ public:
         save(transform(x, r.enc, r.position), r.top);
     }
 
+    void build_proposals(int count) {
+        draft(count, last_embedding());
+    }
+
     void build_decode(int offset, int n, int candidates, int draft_count, bool kv_only = false) {
         tensor raw = nullptr;
         if (!offset) {
             auto e = r.overlap || draft_count ? last_embedding() : nullptr;
             raw = r.overlap ? e : nullptr;
             if (draft_count) {
-                raw = cat(raw, draft(draft_count, e));
+                draft(draft_count, e);
+                raw = cat(raw, ggml_get_rows(c, r.embed, proposals));
             }
         }
         if (n) {
-            raw = cat(raw, rows(r.embed, n));
+            raw = cat(raw, rows(ids, r.embed, n));
         }
         int past = offset ? r.overlap + offset - 1 : 0;
         auto lifted = raw ? lift(transform(raw, r.early, past)) : nullptr;
@@ -585,38 +668,44 @@ public:
         }
     }
 
-    const prediction & run(const tokens & data) {
+    const prediction & run(const tokens & data, bool external_drafts = false) {
         if (!initialized) {
             check(ggml_backend_sched_alloc_graph(sched.get(), gf), "Graph allocation failed");
+            r.max_splits = std::max(r.max_splits, ggml_backend_sched_get_n_splits(sched.get()));
         }
-        if (ids) {
-            check(data.size() == size_t(ggml_nelements(ids)), "Unexpected token count");
-            ggml_backend_tensor_set(ids, data.data(), 0, ggml_nbytes(ids));
+        result.drafts.clear();
+        if (external_drafts) {
+            result.drafts = data;
         }
-        if (previous) {
-            ggml_backend_tensor_set(previous, &r.last, 0, sizeof(r.last));
-        }
+        ids.upload(r.backend.get(), data.data(), data.size());
+        previous.upload(r.backend.get(), &r.last, 1);
         if (selected) {
-            ggml_backend_tensor_set(selected, &r.active, 0, sizeof(r.active));
+            ggml_backend_tensor_set_async(r.backend.get(), selected, &r.active, 0, sizeof(r.active));
         }
         for (auto & att : inputs) {
             if (!initialized || att.coarse) {
-                att.upload(r.position);
+                att.upload(r.backend.get(), r.position);
             }
         }
         initialized = true;
-        check(ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS, "Graph evaluation failed");
+        auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+        if (status != GGML_STATUS_SUCCESS) {
+            ggml_backend_sched_synchronize(sched.get());
+            throw std::runtime_error("Graph evaluation failed");
+        }
         ++r.graph_runs;
         auto read = [&](tensor out, auto & values) {
             if (out) {
                 values.resize(ggml_nelements(out));
-                ggml_backend_tensor_get(out, values.data(), 0, ggml_nbytes(out));
+                auto backend = ggml_backend_sched_get_tensor_backend(sched.get(), out);
+                ggml_backend_tensor_get_async(backend, out, values.data(), 0, ggml_nbytes(out));
                 r.readback_bytes += ggml_nbytes(out);
             }
         };
         read(proposals, result.drafts);
         read(indices, result.ids);
         read(scores, result.logits);
+        ggml_backend_sched_synchronize(sched.get());
         if (tie_scores) {
             // CPU logits are already mapped. Match the reference first-maximum rule.
             auto row = static_cast<const float *>(tie_scores->data);
@@ -643,7 +732,7 @@ void runtime::commit_batch(const tokens & blocks) {
           "Invalid batch or context full");
     // Discard older length buckets instead of retaining scratch space for the whole prompt.
     auto & plan = n == 1 ? single : prefill;
-    if (!plan || plan->chunks != n || plan->bucket != padded(position + n)) {
+    if (!plan || plan->chunks != n || plan->bucket != bucket_size(position + n, capacity)) {
         plan = std::make_unique<graph>(*this, n);
         plan->build_commit();
     }
@@ -671,12 +760,24 @@ const prediction & runtime::decode(int offset, const tokens & input, int candida
           input.size() <= size_t(chunk - 1 - offset + (offset != 0)) &&
           candidates >= 0 && candidates <= vocab && draft_count >= 0 && draft_count <= drafts &&
           (!draft_count || (!offset && input.empty())), "Invalid decode request");
-    auto & plan = decoders[{offset, int(input.size()), candidates, draft_count, !position && !offset}];
+    // Host embedding lookup needs concrete token IDs before verification.
+    const tokens * external = nullptr;
+    if (draft_count && embed->buffer == host_embedding.get()) {
+        auto & proposer = proposers[{draft_count, !position}];
+        if (!proposer) {
+            proposer = std::make_unique<graph>(*this);
+            proposer->build_proposals(draft_count);
+        }
+        external = &proposer->run({}).drafts;
+        draft_count = 0;
+    }
+    const tokens & data = external ? *external : input;
+    auto & plan = decoders[{offset, int(data.size()), candidates, draft_count, !position && !offset}];
     if (!plan) {
         plan = std::make_unique<graph>(*this);
-        plan->build_decode(offset, input.size(), candidates, draft_count);
+        plan->build_decode(offset, data.size(), candidates, draft_count);
     }
-    return plan->run(input);
+    return plan->run(data, external != nullptr);
 }
 
 } // namespace recgen

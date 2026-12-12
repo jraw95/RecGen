@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -19,7 +20,8 @@ struct options {
     tokens ids;
     bool text = false, bench = false, mtp = false, cpu_embd = false, serve_stdio = false;
     int predict = 32, capacity = 2048, threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-    int batch = 64, top_k = 0, seed = -1;
+    bool suffix_draft = false;
+    int batch = 256, top_k = 0, seed = -1;
     float temp = 0, top_p = 1;
     ggml_type kv_type = GGML_TYPE_F16;
 };
@@ -35,6 +37,7 @@ static int parse_int(const string & s) {
 
 static options parse(int argc, char ** argv) {
     options o;
+    int sources = 0;
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
         auto next = [&]() -> string {
@@ -44,11 +47,32 @@ static options parse(int argc, char ** argv) {
             return argv[i];
         };
         if (arg == "--model")         { o.model = next(); }
-        else if (arg == "--prompt")  { o.text = true; o.prompt = next(); }
+        else if (arg == "--prompt")  { ++sources; o.text = true; o.prompt = next(); }
         else if (arg == "--tokens")  {
+            ++sources;
             std::istringstream in(next());
             for (string id; std::getline(in, id, ','); ) {
                 o.ids.push_back(parse_int(id));
+            }
+        }
+        else if (arg == "--tokens-file") {
+            ++sources;
+            std::ifstream in(next());
+            if (!in) {
+                throw std::invalid_argument("Cannot open tokens file");
+            }
+            for (string field; std::getline(in, field, ','); ) {
+                std::istringstream values(field);
+                string value;
+                if (!(values >> value)) {
+                    throw std::invalid_argument("Empty token in tokens file");
+                }
+                do {
+                    o.ids.push_back(parse_int(value));
+                } while (values >> value);
+            }
+            if (in.bad()) {
+                throw std::runtime_error("Cannot read tokens file");
             }
         }
         else if (arg == "--dump-logits") { o.dump = next(); }
@@ -71,10 +95,11 @@ static options parse(int argc, char ** argv) {
         else if (arg == "--temp")        { o.temp = std::stof(next()); }
         else if (arg == "--bench")       { o.bench = true; }
         else if (arg == "--mtp")         { o.mtp = true; }
+        else if (arg == "--suffix-draft") { o.suffix_draft = true; }
         else if (arg == "--serve-stdio") { o.serve_stdio = true; }
         else { throw std::invalid_argument("Unknown option: " + arg); }
     }
-    if (o.model.empty() || (!o.serve_stdio && o.text != o.ids.empty())) {
+    if (o.model.empty() || (!o.serve_stdio && (sources != 1 || o.text != o.ids.empty()))) {
         throw std::invalid_argument("Specify model and exactly one prompt source");
     }
     if (!o.capacity || !o.threads || !o.batch || !std::isfinite(o.temp) || o.temp < 0 ||
@@ -168,11 +193,11 @@ class sampler {
 public:
     explicit sampler(const options & o) : rng(o.seed < 0 ? std::random_device{}() : unsigned(o.seed)), opt(o) {}
 
-    int sample(const recgen::prediction & pred, int row, int vocab) {
+    int sample(const recgen::prediction & pred, int row, int rows, int vocab) {
         if (pred.logits.empty()) {
             return pred.ids[row];
         }
-        const int n = pred.ids.empty() ? vocab : int(pred.ids.size() / (pred.drafts.size() + 1));
+        const int n = pred.ids.empty() ? vocab : int(pred.ids.size() / rows);
         const auto logits = pred.logits.data() + row * n;
         if (opt.temp == 0) {
             return std::max_element(logits, logits + n) - logits;
@@ -212,6 +237,122 @@ public:
     }
 };
 
+// Index the latest continuation of each 2..8-token suffix. A hash collision
+// can evict a proposal, but exact token comparison prevents false matches.
+class suffix_index {
+    static constexpr int bits = 15;
+    static constexpr size_t slots = 1 << bits;
+    tokens history;
+    std::vector<uint32_t> next;
+
+    template<class Visit>
+    void suffixes(Visit visit) {
+        uint32_t hash = 2166136261u;
+        for (size_t n = 1; n <= 8 && n <= history.size(); ++n) {
+            hash = (hash ^ uint32_t(history[history.size() - n])) * 16777619u;
+            if (n >= 2) {
+                visit(n, next[(n - 2) * slots + (hash >> (32 - bits))]);
+            }
+        }
+    }
+
+public:
+    explicit suffix_index(const tokens & prompt) : next(7 * slots) {
+        history.reserve(prompt.size() + 256);
+        for (auto id : prompt) {
+            append(id);
+        }
+    }
+
+    void append(int32_t id) {
+        // Store only suffixes that already have a known next token.
+        suffixes([&](size_t, uint32_t & pos) { pos = history.size(); });
+        history.push_back(id);
+    }
+
+    int propose(tokens & input, int limit) {
+        size_t match = 0;
+        suffixes([&](size_t n, size_t pos) {
+            if (pos >= n && std::equal(history.end() - n, history.end(), history.begin() + pos - n)) {
+                match = pos;
+            }
+        });
+        if (!match) {
+            return 0;
+        }
+        const size_t period = history.size() - match;
+        for (int i = 0; i < limit; ++i) {
+            input.push_back(history[match + i % period]);
+        }
+        return limit;
+    }
+};
+
+class generation {
+    recgen::runtime & r;
+    const options & opt;
+    sampler sampling;
+    std::unique_ptr<suffix_index> suffix;
+    tokens input;
+    int candidates;
+
+public:
+    int passes = 0, accepted = 0, proposed = 0, suffix_proposed = 0, suffix_accepted = 0;
+
+    generation(recgen::runtime & model, const options & o, const tokens & prompt) :
+        r(model), opt(o), sampling(o),
+        candidates(!o.dump.empty() ? 0 : o.temp == 0 ? 1 : std::min(o.top_k, r.vocab)) {
+        if (opt.suffix_draft) {
+            suffix = std::make_unique<suffix_index>(prompt);
+        }
+        input.reserve(4);
+    }
+
+    template<class Emit>
+    void run(tokens & block, int remaining, Emit emit) {
+        while (remaining > 0) {
+            int offset = block.size();
+            input.clear();
+            if (offset) {
+                input.push_back(block.back());
+            }
+            const int limit = std::min({3, r.chunk - 1 - offset, remaining - 1});
+            int count = suffix && limit ? suffix->propose(input, limit) : 0;
+            suffix_proposed += count;
+            int mtp = offset || count || !opt.mtp ? 0 : std::min(r.drafts, limit);
+            proposed += mtp;
+            passes += mtp != 0;
+            const auto & pred = r.decode(offset, input, candidates, mtp);
+            const int k = count + mtp;
+            for (int j = 0; j <= k; ++j) {
+                int id = sampling.sample(pred, j, k + 1, r.vocab);
+                if (!emit(id, pred, j)) {
+                    return;
+                }
+                block.push_back(id);
+                --remaining;
+                if (suffix) {
+                    suffix->append(id);
+                }
+                // Only target tokens enter history. On mismatch the next offset
+                // overwrites rejected local KV, and its mask hides the stale tail.
+                if (j == k || id != (count ? input[j + (offset != 0)] : pred.drafts[j])) {
+                    break;
+                }
+                if (count) {
+                    ++suffix_accepted;
+                } else {
+                    ++accepted;
+                }
+            }
+            if (int(block.size()) == r.chunk) {
+                r.commit(block);
+                block.clear();
+            }
+        }
+    }
+};
+
 static void serve_stdio(options o) {
     recgen::file f(o.model);
     model_ptr tok = tokenizer(f);
@@ -222,6 +363,7 @@ static void serve_stdio(options o) {
 
     using clock = std::chrono::steady_clock;
     string line;
+    tokens committed;
     while (std::getline(std::cin, line)) {
         if (line.empty()) continue;
         if (line == "QUIT") break;
@@ -241,21 +383,27 @@ static void serve_stdio(options o) {
             }
             const int max_total = r.capacity * r.chunk;
             if (int(ids.size()) >= max_total) {
-                ids.erase(ids.begin(), ids.end() - (max_total - std::max(1, std::min(max_tok, 64))));
+                int reserve = std::clamp(max_tok, 1, std::min(64, max_total - 1));
+                ids.erase(ids.begin(), ids.end() - (max_total - reserve));
             }
             max_tok = std::min(max_tok, max_total - int(ids.size()) - 1);
-            r.reset();
+            // A shorter prefix might need evicted ring rows and earlier tap states.
+            if (ids.size() < committed.size() || !std::equal(committed.begin(), committed.end(), ids.begin())) {
+                r.reset();
+                committed.clear();
+            }
 
             options req_opt = o;
             req_opt.temp = std::max(0.0f, temp);
             req_opt.top_k = std::max(0, top_k);
             req_opt.top_p = std::clamp(top_p, 0.01f, 1.0f);
             req_opt.seed = -1;
-            sampler sampling(req_opt);
-            int candidates = req_opt.temp == 0.0f ? 1 : (req_opt.top_k > 0 ? std::min(req_opt.top_k, r.vocab) : 0);
-
             auto start = clock::now();
-            size_t cursor = 0;
+            size_t cursor = committed.size();
+            if (o.bench) {
+                std::cerr << "reused_chunks=" << r.position << '\n';
+            }
+            generation gen(r, req_opt, ids);
             while (ids.size() - cursor >= size_t(r.chunk)) {
                 int n = std::min<size_t>(r.batch_chunks, (ids.size() - cursor) / r.chunk);
                 size_t end = cursor + size_t(n) * r.chunk;
@@ -270,45 +418,38 @@ static void serve_stdio(options o) {
 
             tokens generated;
             string prev_text;
-            while (int(generated.size()) < max_tok) {
-                int offset = int(block.size());
-                tokens input;
-                if (offset) input.push_back(block.back());
-                int k = offset || !o.mtp ? 0 : std::min(r.drafts, max_tok - int(generated.size()) - 1);
-                const auto & pred = r.decode(offset, input, candidates, k);
-                bool hit_eog = false;
-                for (int j = 0; j <= k; ++j) {
-                    int id = sampling.sample(pred, j, r.vocab);
-                    if (llama_vocab_is_eog(vocab, id)) {
-                        hit_eog = true;
-                        break;
-                    }
-                    block.push_back(id);
-                    generated.push_back(id);
-                    string cur_text = detokenize(vocab, generated);
-                    if (cur_text.size() > prev_text.size()) {
-                        string delta = cur_text.substr(prev_text.size());
-                        prev_text = cur_text;
-                        std::cout << "T " << hex_encode(delta) << '\n' << std::flush;
-                    }
-                    if (j == k || id != pred.drafts[j]) break;
+            gen.run(block, max_tok, [&](int id, const recgen::prediction &, int) {
+                if (llama_vocab_is_eog(vocab, id)) {
+                    return false;
                 }
-                if (hit_eog) break;
-                if (int(block.size()) == r.chunk) {
-                    r.commit(block);
-                    block.clear();
+                generated.push_back(id);
+                string cur_text = detokenize(vocab, generated);
+                if (cur_text.size() > prev_text.size()) {
+                    string delta = cur_text.substr(prev_text.size());
+                    prev_text = cur_text;
+                    std::cout << "T " << hex_encode(delta) << '\n' << std::flush;
                 }
-            }
+                return true;
+            });
             auto end = clock::now();
             double pre = std::chrono::duration<double>(prefilled - start).count();
             double dec = std::chrono::duration<double>(end - prefilled).count();
             double pre_tps = pre > 0 ? ids.size() / pre : 0.0;
             double dec_tps = dec > 0 ? generated.size() / dec : 0.0;
             double coarse_mib = r.enc.bytes(r.position) / mib;
+            if (o.bench) {
+                std::cerr << "suffix_proposed=" << gen.suffix_proposed << " suffix_accepted=" << gen.suffix_accepted
+                          << " max_splits=" << r.max_splits << '\n';
+            }
             std::cout << "DONE " << pre_tps << ' ' << dec_tps << ' ' << ids.size() << ' '
                       << generated.size() << ' ' << coarse_mib << ' ' << (r.weight_bytes / mib)
                       << ' ' << r.device_name() << '\n' << std::flush;
+            committed = std::move(ids);
+            committed.insert(committed.end(), generated.begin(), generated.end());
+            committed.resize(size_t(r.position) * r.chunk);
         } catch (const std::exception & e) {
+            r.reset();
+            committed.clear();
             std::cout << "ERR " << hex_encode(e.what()) << '\n' << std::flush;
         }
     }
@@ -330,8 +471,7 @@ static void generate(options o) {
         }
     }
     recgen::runtime r(f, o.capacity, o.threads, o.device, o.kv_type, o.batch, o.cpu_embd);
-    sampler sampling(o);
-    if (o.mtp && !r.drafts) {
+    if (o.mtp && !o.suffix_draft && !r.drafts) {
         throw std::invalid_argument("No MTP heads in model");
     }
     std::ofstream dump;
@@ -344,10 +484,9 @@ static void generate(options o) {
     }
     size_t stride = sizeof(float) * r.vocab;
     tokens block, generated;
-    int passes = 0, accepted = 0, proposed = 0;
     using clock = std::chrono::steady_clock;
-    int candidates = !o.dump.empty() ? 0 : o.temp == 0 ? 1 : std::min(o.top_k, r.vocab);
     auto start = clock::now();
+    generation gen(r, o, o.ids);
     auto score_prompt = [&](size_t i, int n) {
         const auto & pred = r.decode(0, tokens(o.ids.begin() + i, o.ids.begin() + i + n - 1));
         dump.write(reinterpret_cast<const char *>(pred.logits.data()), n * stride);
@@ -380,36 +519,13 @@ static void generate(options o) {
         }
     }
     auto prefilled = clock::now();
-    while (int(generated.size()) < o.predict) {
-        int offset = block.size();
-        tokens input;
-        if (offset) {
-            input.push_back(block.back());
+    gen.run(block, o.predict, [&](int id, const recgen::prediction & pred, int row) {
+        if (dump.is_open()) {
+            dump.write(reinterpret_cast<const char *>(pred.logits.data() + row * r.vocab), stride);
         }
-        int k = offset || !o.mtp ? 0 : std::min(r.drafts, o.predict - int(generated.size()) - 1);
-        if (k) {
-            ++passes;
-            proposed += k;
-        }
-        const auto & pred = r.decode(offset, input, candidates, k);
-        for (int j = 0; j <= k; ++j) {
-            // Sample only the target. Reuse the next row iff its proposed prefix matches.
-            int id = sampling.sample(pred, j, r.vocab);
-            if (dump.is_open()) {
-                dump.write(reinterpret_cast<const char *>(pred.logits.data() + j * r.vocab), stride);
-            }
-            block.push_back(id);
-            generated.push_back(id);
-            if (j == k || id != pred.drafts[j]) {
-                break;
-            }
-            ++accepted;
-        }
-        if (int(block.size()) == r.chunk) {
-            r.commit(block);
-            block.clear();
-        }
-    }
+        generated.push_back(id);
+        return true;
+    });
     auto end = clock::now();
     if (dump.is_open()) {
         dump.close();
@@ -433,26 +549,41 @@ static void generate(options o) {
                   << " coarse_kv_bytes=" << coarse << " coarse_kv_MiB=" << coarse / mib
                   << " coarse_capacity_bytes=" << r.enc.allocated_bytes()
                   << " graph_builds=" << r.graph_builds << " graph_runs=" << r.graph_runs
+                  << " max_splits=" << r.max_splits
                   << " readback_bytes=" << r.readback_bytes
                   << " host_embedding_bytes=" << r.host_bytes << " device=" << r.device_name()
                   << " kv_type=" << ggml_type_name(o.kv_type)
                   << " local_kv_bytes=" << local << " local_kv_MiB=" << local / mib
+                  << " local_capacity_bytes=" << r.local_capacity_bytes()
                   << " weight_bytes=" << r.weight_bytes << " weight_MiB=" << r.weight_bytes / mib
-                  << " mtp_passes=" << passes << " mtp_proposed=" << proposed
-                  << " mtp_accepted=" << accepted << '\n';
+                  << " mtp_passes=" << gen.passes << " mtp_proposed=" << gen.proposed
+                  << " mtp_accepted=" << gen.accepted << " suffix_proposed=" << gen.suffix_proposed
+                  << " suffix_accepted=" << gen.suffix_accepted << '\n';
     }
 }
 
 int main(int argc, char ** argv) {
     if (argc == 1 || string(argv[1]) == "--help") {
-        std::cout << "llama-recgen --model FILE (--prompt TEXT | --tokens 1,2,3) [--n-predict N] [--temp T]\n"
-                     "  [--ctx-chunks N] [--batch-chunks 64] [--device auto|CPU|NAME] [--threads N] [--cpu-embd]\n"
-                     "  [--kv-type f16|q8_0|f32] [--mtp] [--top-k K] [--top-p P] [--seed N] [--bench] [--dump-logits FILE]\n"
+        std::cout << "llama-recgen --model FILE (--prompt TEXT | --tokens 1,2,3 | --tokens-file FILE | --serve-stdio)\n"
+                     "  [--ctx-chunks N] [--batch-chunks 256] [--device auto|CPU|NAME] [--threads N] [--cpu-embd]\n"
+                     "  [--kv-type f16|q8_0|f32] [--mtp] [--suffix-draft] [--n-predict N] [--temp T]\n"
+                     "  [--top-k K] [--top-p P] [--seed N] [--bench] [--dump-logits FILE]\n"
+                     "  Token files contain comma or whitespace separated decimal IDs. KV type selects encoder precision.\n"
                      "  Logits are raw float32 [prompt + generated, vocab], one row per target token.\n"
                      "llama-recgen --list-devices\n"
                      "llama-recgen --quantize INPUT OUTPUT q4_k_m|q4_k_pro|q8_0\n";
         return 0;
     }
+#if defined(GGML_USE_HIP)
+    // Capture the whole graph unless the caller explicitly requests chunking.
+    if (!std::getenv("GGML_CUDA_GRAPH_CHUNK_SIZE")) {
+#ifdef _WIN32
+        _putenv_s("GGML_CUDA_GRAPH_CHUNK_SIZE", "0");
+#else
+        setenv("GGML_CUDA_GRAPH_CHUNK_SIZE", "0", 0);
+#endif
+    }
+#endif
     llama_backend_init();
     int status = 0;
     try {

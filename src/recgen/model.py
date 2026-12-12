@@ -451,9 +451,12 @@ class RecGenModel(nn.Module):
     set_fused_kernels = staticmethod(set_fused_kernels)
 
     def enable_packed_projections(self, enabled: bool = True) -> None:
-        for module in self.modules():
-            if isinstance(module, (CausalSelfAttention, SwiGLUMLP)):
-                module.enable_packed_projections = enabled
+        from recgen.layers import pack_projections
+
+        if enabled:
+            for module in list(self.modules()):
+                if isinstance(module, (CausalSelfAttention, SwiGLUMLP)):
+                    pack_projections(module)
 
     def set_gradient_checkpointing(
         self,

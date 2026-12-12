@@ -14,6 +14,8 @@ Includes:
 
 from __future__ import annotations
 
+from functools import lru_cache
+from inspect import signature
 import math
 from typing import Callable
 
@@ -111,305 +113,147 @@ def _log1mexp_neg(x: torch.Tensor) -> torch.Tensor:
     return torch.where(use_expm1, branch_large, branch_small)
 
 
+def _validate_mass(value):
+    valid = torch.isfinite(value).all()
+    message = "Teacher distribution contains a row with zero total probability mass."
+    if value.is_cuda:
+        torch._assert_async(valid, message)
+    elif not valid:
+        raise ValueError(message)
+
+
+def _distribution(lp, tail, has_tail):
+    tail = torch.where(torch.isfinite(tail) & has_tail, tail.float(), -torch.inf)
+    teacher = torch.cat((lp.float(), tail[:, None]), -1)
+    norm = teacher.logsumexp(-1, keepdim=True)
+    _validate_mass(norm)
+    return teacher - norm
+
+
+def _divergence(log_p, log_q, kind, beta):
+    """Return per-row loss, forward KL for difficulty, and d(loss)/d(log q)."""
+    p = log_p.exp()
+    kl = torch.where(p > 0, p * (log_p - log_q), 0.).sum(-1)
+    if kind == "forward_kl":
+        return kl, kl, -p
+    if kind != "skew_jsd" or not 0 <= beta <= 1:
+        raise ValueError("Expected forward_kl or skew_jsd with beta in [0,1]")
+    if beta in (0., 1.):
+        return torch.zeros_like(kl), kl, torch.zeros_like(p)
+    mix = torch.logaddexp(log_p + math.log(beta), log_q + math.log1p(-beta))
+    q = log_q.exp()
+    student = (1 - beta) * torch.where(q > 0, q * (log_q - mix), 0.)
+    teacher = beta * torch.where(p > 0, p * (log_p - mix), 0.)
+    return (teacher + student).sum(-1), kl, student
+
+
+def _row_weights(kl, offsets, difficulty, sequence_length):
+    weights = torch.ones_like(kl)
+    if offsets is None and not difficulty:
+        return weights
+    if offsets is not None:
+        # Row zero predicts token one. Reset at each sequence after dropping token zero.
+        table = torch.as_tensor(offsets, dtype=torch.float32).to(kl.device, non_blocking=True)
+        positions = torch.arange(len(kl), device=kl.device)
+        if sequence_length:
+            positions = positions % (sequence_length - 1) + 1
+        weights = table[positions % len(table)] / table.mean().clamp_min(1e-12)
+    if difficulty:
+        values = kl.detach().clamp_min(0)
+        weights = weights * (0.5 + 0.5 * (values / values.mean().clamp_min(1e-12)).sqrt()).clamp(0.4, 2.)
+    return weights / weights.mean().clamp_min(1e-12)
+
+
 class _TiledLinearCEBucketKDFn(torch.autograd.Function):
     @staticmethod
-    def forward(  # type: ignore[override]
-        ctx,
-        hiddens: torch.Tensor,  # (N, D)
-        weight: torch.Tensor,  # (V, D)
-        targets: torch.Tensor,  # (N,) int64 in [0, V)
-        topk_ids: torch.Tensor | None,  # (N, K) int32/int64
-        topk_logprobs: torch.Tensor | None,  # (N, K) fp16/fp32
-        log_tail: torch.Tensor | None,  # (N,) fp32
-        ce_weight: float,
-        kl_weight: float,
-        temperature: float,
-        tile_size: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        n_rows, _d_dim = hiddens.shape
-        device = hiddens.device
-        need_h_grad = hiddens.requires_grad
-        need_w_grad = weight.requires_grad
-        need_grad = need_h_grad or need_w_grad
-
-        if n_rows == 0:
-            zero_c = torch.zeros((), device=device, dtype=torch.float32)
-            zero_ce = torch.zeros((), device=device, dtype=torch.float32)
-            zero_kl = torch.zeros((), device=device, dtype=torch.float32)
-            ctx.save_for_backward(
-                torch.empty_like(hiddens) if need_h_grad else None,
-                torch.zeros_like(weight) if need_w_grad else None,
-            )
-            ctx.need_h_grad = need_h_grad
-            ctx.need_w_grad = need_w_grad
-            ctx.weight_dtype = weight.dtype
-            ctx.mark_non_differentiable(zero_ce, zero_kl)
-            return zero_c, zero_ce, zero_kl
-
-        inv_n = 1.0 / float(n_rows)
-        temp = float(temperature)
-        use_kd = (
-            (kl_weight > 0.0)
-            and (topk_ids is not None)
-            and (topk_logprobs is not None)
-            and (log_tail is not None)
-        )
-        ce_sum = torch.zeros((), device=device, dtype=torch.float32)
-        kl_sum = torch.zeros((), device=device, dtype=torch.float32)
-
-        d_h = torch.empty_like(hiddens) if need_h_grad else None
-        d_w = torch.zeros(weight.shape, device=device, dtype=torch.float32) if need_w_grad else None
-
-        w_dtype = weight.dtype
-        step = max(1, int(tile_size))
-
-        with torch.no_grad():
-            for start in range(0, n_rows, step):
-                end = min(n_rows, start + step)
-                m = end - start
-                h_tile = hiddens[start:end]
-                h_w = h_tile.to(w_dtype) if h_tile.dtype != w_dtype else h_tile
-                z = F.linear(h_w, weight).float()  # (m, V)
-                # Center student logits in FP32 to prevent catastrophic cancellation under large offsets.
-                z.sub_(z.amax(dim=-1, keepdim=True))
-                lse_1 = torch.logsumexp(z, dim=-1, keepdim=True)  # (m, 1)
-                z.sub_(lse_1)  # z now holds log_q_1 in-place!
-                t_tile = targets[start:end].long()
-                if ce_weight > 0.0:
-                    ce_sum.add_(-z.gather(1, t_tile.unsqueeze(1)).squeeze(1).sum())
-
-                d_z: torch.Tensor | None = None
-
-                if not use_kd:
-                    if need_grad and ce_weight > 0.0:
-                        z.exp_()
-                        z.scatter_add_(
-                            1,
-                            t_tile.unsqueeze(1),
-                            torch.full((m, 1), -1.0, device=device, dtype=torch.float32),
-                        )
-                        z.mul_(ce_weight * inv_n)
-                        d_z = z
+    def forward(ctx, h, w, targets, ids, lp, tail, ce_weight, kl_weight, temp, tile_size,
+                kind, beta, offsets, difficulty, sequence_length, dense_teacher):
+        n = len(h)
+        ce = h.new_zeros(n, dtype=torch.float32)
+        kd, kl = torch.zeros_like(ce), torch.zeros_like(ce)
+        dh = torch.empty_like(h) if h.requires_grad else None
+        dw = torch.zeros_like(w, dtype=torch.float32) if w.requires_grad else None
+        use_kd = kl_weight > 0 and (dense_teacher is not None or
+                                    (ids is not None and lp is not None and tail is not None))
+        # A frozen head permits deferring row scaling until after the projection.
+        # Trainable heads require the global difficulty mean before accumulating dW.
+        passes = 2 if dw is not None and difficulty else 1
+        for iteration in range(passes):
+            weights = _row_weights(kl, offsets, difficulty, sequence_length) if dw is not None else None
+            for start in range(0, n, tile_size):
+                sl = slice(start, start + tile_size)
+                x = h[sl].to(w.dtype)
+                z = F.linear(x, w).float()
+                log_q1 = F.log_softmax(z, -1)
+                if temp == 1 or not use_kd:
+                    del z
+                target = targets[sl, None].long()
+                if ce_weight:
+                    ce[sl] = -log_q1.gather(1, target).flatten()
+                if use_kd:
+                    if temp == 1:
+                        log_q = log_q1
+                    else:
+                        log_q = F.log_softmax(z.div_(temp), -1)
+                        del z
+                    if dense_teacher is not None:
+                        logits, th, tw = dense_teacher
+                        t = logits[sl] if logits is not None else F.linear(th[sl].to(tw.dtype), tw)
+                        _validate_mass(t.amax(-1))
+                        log_p = F.log_softmax(t.float() / temp, -1)
+                        buckets = log_q
+                    else:
+                        idx = ids[sl].long()
+                        head = log_q.gather(1, idx)
+                        # Direct masked reduction also preserves tails below FP32 epsilon.
+                        log_q.scatter_(1, idx, -torch.inf)
+                        rest = log_q.logsumexp(-1, keepdim=True)
+                        buckets = torch.cat((head, rest), -1)
+                        log_p = _distribution(lp[sl], tail[sl], idx.size(1) < w.size(0))
+                    value, kl[sl], score = _divergence(log_p, buckets, kind, beta)
+                    kd[sl] = value * temp**2
+                if iteration + 1 < passes or (dh is None and dw is None):
+                    continue
+                if use_kd:
+                    if dense_teacher is None:
+                        # Distribute the tail derivative according to q conditioned on the tail.
+                        conditional = (log_q - torch.where(torch.isfinite(rest), rest, 0.)).exp_()
+                        conditional.mul_(score[:, -1:])
+                        conditional.scatter_(1, idx, score[:, :-1])
+                        log_q.scatter_(1, idx, head)
+                    else:
+                        conditional = score
+                    scale = -score.sum(-1, keepdim=True) * (kl_weight * temp)
+                    if temp == 1:
+                        scale.add_(ce_weight)
+                    dz = log_q.exp_().mul_(scale).add_(conditional, alpha=kl_weight * temp)
+                    if temp != 1 and ce_weight:
+                        dz.add_(log_q1.exp_(), alpha=ce_weight)
+                    del conditional, log_q, score, buckets, log_p
                 else:
-                    assert topk_ids is not None and topk_logprobs is not None and log_tail is not None
-                    if temp == 1.0:
-                        log_q = z
-                    else:
-                        log_q = z / temp
-                        lse_t = torch.logsumexp(log_q, dim=-1, keepdim=True)
-                        log_q.sub_(lse_t)
-
-                    idx = topk_ids[start:end].long()  # (m, K)
-                    k_dim = idx.shape[1]
-                    vocab_dim = log_q.shape[1]
-                    log_q_top = log_q.gather(1, idx)  # (m, K)
-
-                    # O(K) exact tail log-mass via log1mexp on normal rows; exact masked fallback ONLY on
-                    # ultra-confident rows (lse_top > -1e-3, where 1 - q_top loses FP32 bits or underflows).
-                    if k_dim < vocab_dim:
-                        lse_top = torch.logsumexp(log_q_top, dim=-1)  # (m,)
-                        rare_mask = lse_top > -1e-3
-                        has_rare = bool(rare_mask.any().item())
-                        log_q_tail = _log1mexp_neg(lse_top)
-                        if has_rare:
-                            rare_idx = torch.nonzero(rare_mask, as_tuple=False).squeeze(-1)
-                            log_q_rare = log_q.index_select(0, rare_idx)
-                            idx_rare = idx.index_select(0, rare_idx)
-                            z_masked_rare = log_q_rare.clone()
-                            z_masked_rare.scatter_(1, idx_rare, float("-inf"))
-                            lse_tail_rare = torch.logsumexp(z_masked_rare, dim=-1)
-                            log_q_tail = log_q_tail.clone()
-                            log_q_tail.index_copy_(0, rare_idx, lse_tail_rare)
-                        else:
-                            rare_idx = log_q_rare = idx_rare = z_masked_rare = lse_tail_rare = None
-                    else:
-                        rare_mask = torch.zeros((m,), device=device, dtype=torch.bool)
-                        has_rare = False
-                        rare_idx = log_q_rare = idx_rare = z_masked_rare = lse_tail_rare = None
-                        log_q_tail = torch.full((m,), float("-inf"), device=device, dtype=torch.float32)
-
-                    # Normalize cached teacher head+tail distribution in FP32 on read.
-                    lp_top = topk_logprobs[start:end].float()
-                    lp_tail = log_tail[start:end].float()
-                    has_tail = (
-                        (k_dim < vocab_dim)
-                        & torch.isfinite(lp_tail)
-                        & torch.isfinite(log_q_tail)
-                    )
-                    lp_tail_safe = torch.where(
-                        has_tail, lp_tail, torch.full_like(lp_tail, float("-inf"))
-                    )
-                    lp_all = torch.cat([lp_top, lp_tail_safe.unsqueeze(1)], dim=1)  # (m, K+1)
-                    lp_lse = torch.logsumexp(lp_all, dim=-1, keepdim=True)
-                    if not bool(torch.isfinite(lp_lse).all().item()):
-                        raise ValueError(
-                            "Teacher distribution contains a row with zero total probability mass (non-finite logsumexp)."
-                        )
-                    lp_norm = lp_all - lp_lse
-                    lp_top_n = lp_norm[:, :k_dim]
-                    lp_tail_n = lp_norm[:, k_dim]
-                    p_top = lp_top_n.exp()
-                    p_tail = torch.where(has_tail, lp_tail_n.exp(), torch.zeros_like(lp_tail_n))
-
-                    # Sum KL strictly over positive teacher support (eliminates 0 * (-inf) NaNs).
-                    pos_head = p_top > 0.0
-                    kl_head = torch.where(
-                        pos_head,
-                        p_top * (lp_top_n - log_q_top),
-                        torch.zeros_like(p_top),
-                    ).sum(dim=-1)
-                    pos_tail = has_tail & (p_tail > 0.0)
-                    kl_tail = torch.where(
-                        pos_tail,
-                        p_tail * (lp_tail_n - log_q_tail),
-                        torch.zeros_like(p_tail),
-                    )
-                    kl_sum.add_((temp * temp) * (kl_head + kl_tail).sum())
-
-                    if need_grad:
-                        # Exact algebraic Bucket-KL identity:
-                        # For m not in S: dL_kl/dz_m = T * (1 - p_tail / q_tail) * q_m = T * alpha * q_m
-                        # For m in S:     dL_kl/dz_m = T * (q_m - p_m) = T * alpha * q_m + T * ((1 - alpha) * q_m - p_m)
-                        # Reduces T=1 memory from 8 full (m, V) FP32 buffers + 3 exp() to 1 buffer + 1 exp()!
-                        normal_tail = has_tail & (~rare_mask)
-                        q_tail_safe = torch.where(
-                            normal_tail,
-                            log_q_tail.exp().clamp(min=1e-12),
-                            torch.ones_like(log_q_tail),
-                        )
-                        tail_ratio = torch.where(
-                            normal_tail,
-                            p_tail / q_tail_safe,
-                            torch.zeros_like(p_tail),
-                        )
-                        alpha = 1.0 - tail_ratio  # (m,)
-
-                        log_q.exp_()  # in-place q_t (and q_1 when temp == 1.0)
-                        q_top = log_q.gather(1, idx)
-                        if temp == 1.0:
-                            log_q.mul_(((ce_weight + kl_weight * alpha) * inv_n).unsqueeze(1))
-                            head_corr = (kl_weight * inv_n) * (tail_ratio.unsqueeze(1) * q_top - p_top)
-                            log_q.scatter_add_(1, idx, head_corr)
-                            if ce_weight > 0.0:
-                                log_q.scatter_add_(
-                                    1,
-                                    t_tile.unsqueeze(1),
-                                    torch.full((m, 1), -ce_weight * inv_n, device=device, dtype=torch.float32),
-                                )
-                            if has_rare:
-                                assert (
-                                    rare_idx is not None
-                                    and log_q_rare is not None
-                                    and idx_rare is not None
-                                    and z_masked_rare is not None
-                                    and lse_tail_rare is not None
-                                )
-                                d_rare = log_q_rare.exp().mul_((ce_weight + kl_weight) * inv_n)
-                                has_tail_r = has_tail.index_select(0, rare_idx)
-                                p_tail_r = p_tail.index_select(0, rare_idx)
-                                p_top_r = p_top.index_select(0, rare_idx)
-                                safe_lse_r = torch.where(
-                                    has_tail_r, lse_tail_rare, torch.zeros_like(lse_tail_rare)
-                                ).unsqueeze(1)
-                                z_tail_r = torch.where(
-                                    has_tail_r.unsqueeze(1),
-                                    z_masked_rare - safe_lse_r,
-                                    torch.full_like(z_masked_rare, float("-inf")),
-                                )
-                                d_rare.sub_(z_tail_r.exp().mul_((p_tail_r * (kl_weight * inv_n)).unsqueeze(1)))
-                                d_rare.scatter_add_(1, idx_rare, p_top_r * (-kl_weight * inv_n))
-                                if ce_weight > 0.0:
-                                    t_rare = t_tile.index_select(0, rare_idx).unsqueeze(1)
-                                    d_rare.scatter_add_(
-                                        1,
-                                        t_rare,
-                                        torch.full(
-                                            (rare_idx.shape[0], 1),
-                                            -ce_weight * inv_n,
-                                            device=device,
-                                            dtype=torch.float32,
-                                        ),
-                                    )
-                                log_q.index_copy_(0, rare_idx, d_rare)
-                                del d_rare, z_tail_r
-                            d_z = log_q
-                        else:
-                            kl_scale = kl_weight * temp * inv_n
-                            log_q.mul_((kl_scale * alpha).unsqueeze(1))
-                            head_corr = kl_scale * (tail_ratio.unsqueeze(1) * q_top - p_top)
-                            log_q.scatter_add_(1, idx, head_corr)
-                            if has_rare:
-                                assert (
-                                    rare_idx is not None
-                                    and log_q_rare is not None
-                                    and idx_rare is not None
-                                    and z_masked_rare is not None
-                                    and lse_tail_rare is not None
-                                )
-                                d_rare = log_q_rare.exp().mul_(kl_scale)
-                                has_tail_r = has_tail.index_select(0, rare_idx)
-                                p_tail_r = p_tail.index_select(0, rare_idx)
-                                p_top_r = p_top.index_select(0, rare_idx)
-                                safe_lse_r = torch.where(
-                                    has_tail_r, lse_tail_rare, torch.zeros_like(lse_tail_rare)
-                                ).unsqueeze(1)
-                                z_tail_r = torch.where(
-                                    has_tail_r.unsqueeze(1),
-                                    z_masked_rare - safe_lse_r,
-                                    torch.full_like(z_masked_rare, float("-inf")),
-                                )
-                                d_rare.sub_(z_tail_r.exp().mul_((p_tail_r * kl_scale).unsqueeze(1)))
-                                d_rare.scatter_add_(1, idx_rare, p_top_r * (-kl_scale))
-                                log_q.index_copy_(0, rare_idx, d_rare)
-                                del d_rare, z_tail_r
-                            if ce_weight > 0.0:
-                                z.exp_()
-                                z.scatter_add_(
-                                    1,
-                                    t_tile.unsqueeze(1),
-                                    torch.full((m, 1), -1.0, device=device, dtype=torch.float32),
-                                )
-                                log_q.add_(z, alpha=ce_weight * inv_n)
-                            d_z = log_q
-                        del q_top, head_corr
-                    if z_masked_rare is not None:
-                        del z_masked_rare, log_q_rare
-
-                if d_z is not None:
-                    d_z_w = d_z.to(w_dtype)
-                    if d_h is not None:
-                        d_h[start:end].copy_((d_z_w @ weight).to(d_h.dtype))
-                    if d_w is not None:
-                        d_w.add_((d_z_w.t() @ h_w).float())
-                    del d_z, d_z_w
-                elif need_grad:
-                    if d_h is not None:
-                        d_h[start:end].zero_()
-                del z
-
-        ce_mean = ce_sum * inv_n
-        kl_mean = kl_sum * inv_n
-        combined = ce_weight * ce_mean + kl_weight * kl_mean
-
-        ctx.save_for_backward(d_h, d_w)
-        ctx.need_h_grad = need_h_grad
-        ctx.need_w_grad = need_w_grad
-        ctx.weight_dtype = weight.dtype
-        ce_det = ce_mean.detach()
-        kl_det = kl_mean.detach()
-        ctx.mark_non_differentiable(ce_det, kl_det)
-        return combined, ce_det, kl_det
+                    dz = log_q1.exp_().mul_(ce_weight)
+                if ce_weight:
+                    dz.scatter_add_(1, target, dz.new_full(target.shape, -ce_weight))
+                dz.div_(n)
+                if dw is not None:
+                    dw.add_(((dz * weights[sl, None]).to(w.dtype).T @ x).float())
+                if dh is not None:
+                    dh[sl] = dz.to(w.dtype) @ w
+                del dz, log_q1
+        weights = _row_weights(kl, offsets, difficulty, sequence_length)
+        if dh is not None:
+            dh.mul_(weights[:, None])
+        ctx.save_for_backward(dh, dw)
+        ctx.weight_dtype = w.dtype
+        ce_mean, kd_mean = (ce * weights).mean(), (kd * weights).mean()
+        ctx.mark_non_differentiable(ce_mean, kd_mean)
+        return ce_weight * ce_mean + kl_weight * kd_mean, ce_mean, kd_mean
 
     @staticmethod
-    def backward(ctx, grad_combined: torch.Tensor, _grad_ce: torch.Tensor, _grad_kl: torch.Tensor):  # type: ignore[override]
-        d_h, d_w = ctx.saved_tensors
-        grad_h = None
-        grad_w = None
-        if ctx.need_h_grad and d_h is not None:
-            grad_h = d_h * grad_combined.to(d_h.dtype)
-        if ctx.need_w_grad and d_w is not None:
-            grad_w = (d_w * grad_combined.float()).to(dtype=ctx.weight_dtype)
-        return grad_h, grad_w, None, None, None, None, None, None, None, None
+    def backward(ctx, grad, *_):
+        dh, dw = ctx.saved_tensors
+        return (None if dh is None else dh * grad,
+                None if dw is None else (dw * grad).to(ctx.weight_dtype), *([None] * 14))
 
 
 class _TiledLinearDenseCEKDFn(torch.autograd.Function):
@@ -527,10 +371,7 @@ class _TiledLinearDenseCEKDFn(torch.autograd.Function):
                     assert t_z_raw is not None and ce_w_t is not None and kl_w_t is not None and inv_n_t is not None
                     if teacher_logits is not None:
                         t_row_max = t_z_raw.float().amax(dim=-1)
-                        if not bool(torch.isfinite(t_row_max).all().item()):
-                            raise ValueError(
-                                "Teacher logits contain a row with no finite entries (zero total probability mass)."
-                            )
+                        _validate_mass(t_row_max)
                     if ce_weight > 0.0:
                         fn = (
                             _get_compiled_t1("ce_kl", dynamic=(m != step))
@@ -580,10 +421,7 @@ class _TiledLinearDenseCEKDFn(torch.autograd.Function):
                     t_z = t_z_raw.float()
                     del t_z_raw
                     t_max = t_z.amax(dim=-1, keepdim=True)
-                    if not bool(torch.isfinite(t_max).all().item()):
-                        raise ValueError(
-                            "Teacher logits contain a row with no finite entries (zero total probability mass)."
-                        )
+                    _validate_mass(t_max)
                     t_z = t_z - t_max
 
                     if temp == 1.0:
@@ -635,16 +473,29 @@ class _TiledLinearDenseCEKDFn(torch.autograd.Function):
 
 
 class _IndexedLogits(torch.autograd.Function):
-    """Bound temporary storage to a chunk of gathered weights, even during backward."""
+    """Indexed dots with FP32 accumulation and a bounded portable fallback."""
 
     @staticmethod
     def forward(ctx, h, w, ids):
+        h, w, ids = h.contiguous(), w.contiguous(), ids.contiguous()
         ctx.save_for_backward(h, w, ids)
-        ctx.rows = max(1, (4 << 20) // (ids.size(1) * w.size(1)))
+        ctx.rows = 256
+        ctx.kernel = None
         out = h.new_empty(ids.shape, dtype=torch.float32)
+        if h.is_cuda and w.size(1) <= 8192:
+            try:
+                from .indexed_dot import indexed_dot_fwd, indexed_dot_bwd, triton
+            except ImportError:
+                pass
+            else:
+                indexed_dot_fwd[(ids.numel(),)](h, w, ids, out, ids.size(1), w.size(1),
+                                                triton.next_power_of_2(w.size(1)))
+                ctx.kernel = indexed_dot_bwd
+                return out
+        dtype = h.dtype if h.is_cuda else torch.float32
         for start in range(0, len(h), ctx.rows):
             sl = slice(start, start + ctx.rows)
-            out[sl] = (w[ids[sl]].float() * h[sl, None].float()).sum(-1)
+            out[sl] = torch.bmm(w[ids[sl]].to(dtype), h[sl, :, None].to(dtype)).squeeze(-1)
         return out
 
     @staticmethod
@@ -652,66 +503,61 @@ class _IndexedLogits(torch.autograd.Function):
         h, w, ids = ctx.saved_tensors
         dh = torch.empty_like(h) if ctx.needs_input_grad[0] else None
         dw = torch.zeros_like(w, dtype=torch.float32) if ctx.needs_input_grad[1] else None
-        for start in range(0, len(h), ctx.rows):
-            sl = slice(start, start + ctx.rows)
-            g = grad[sl, :, None]
-            if dh is not None:
-                dh[sl] = (g * w[ids[sl]].float()).sum(1)
-            if dw is not None:
-                delta = g * h[sl, None].float()
-                dw.index_add_(0, ids[sl].flatten(), delta.flatten(0, 1))
+        if ctx.kernel is not None:
+            ctx.kernel[(len(h), (w.size(1) + 255) // 256)](
+                h, w, ids, grad.contiguous(), dh, dw, ids.size(1), w.size(1), 256,
+                dw is not None, dh is not None)
+        else:
+            dtype = h.dtype if h.is_cuda else torch.float32
+            for start in range(0, len(h), ctx.rows):
+                sl = slice(start, start + ctx.rows)
+                g = grad[sl, :, None]
+                if dh is not None:
+                    dh[sl] = torch.bmm(g.transpose(1, 2).to(dtype), w[ids[sl]].to(dtype)).squeeze(1)
+                if dw is not None:
+                    delta = g * h[sl, None].float()
+                    dw.index_add_(0, ids[sl].flatten(), delta.flatten(0, 1))
         return dh, None if dw is None else dw.to(w.dtype), None
 
 
-def _cce_bucket_kd(h, w, targets, ids, lp, tail, ce_weight, kl_weight, tile_size, linear_ce):
-    """Use CCE's differentiable LSE for the dense term and indexed dots for the rest."""
+@lru_cache(None)
+def _has_return_lse(linear_ce):
+    return "return_lse" in signature(linear_ce).parameters
+
+
+def _cce_bucket_kd(h, w, targets, ids, lp, tail, ce_weight, kl_weight, tile_size, linear_ce,
+                   kind="forward_kl", beta=0.25, offsets=None, difficulty=False, sequence_length=None):
+    """Differentiate the dense normalizer via CCE and the retained logits via indexed dots."""
     ids = ids.long()
     x = h.to(w.dtype)
-    from inspect import signature
-    options = dict(reduction="none", filter_eps=None, impl="cce")
-    if "return_lse" in signature(linear_ce).parameters:
+    options = dict(reduction="none", filter_eps=1e-6 if x.is_cuda else None, impl="cce")
+    if _has_return_lse(linear_ce):
         ce, lse = linear_ce(x, w, targets.long(), return_lse=True, **options)
     else:
-        # Older CCE releases expose only CE = LSE - z_target.
         ce = linear_ce(x, w, targets.long(), **options)
         lse = ce + _IndexedLogits.apply(x, w, targets.long()[:, None]).squeeze(1)
     top = _IndexedLogits.apply(x, w, ids)
     with torch.no_grad():
         log_q = top - lse.float()[:, None]
         mass = torch.logsumexp(log_q, -1)
-        rare = mass > -1e-3
-        log_tail = _log1mexp_neg(mass.masked_fill(rare, -1.0))
-        tail = tail.float().masked_fill(~torch.isfinite(tail), -torch.inf)
-        teacher = torch.cat((lp.float(), tail[:, None]), -1)
-        norm = torch.logsumexp(teacher, -1, keepdim=True)
-        if not torch.isfinite(norm).all():
-            raise ValueError("Teacher distribution contains a row with zero total probability mass.")
-        log_p = teacher - norm
-        p = log_p.exp()
-        diff = log_p - torch.cat((log_q, log_tail[:, None]), -1)
-        kl = torch.where(p > 0, p * diff, 0).sum(-1)
-        ratio = p[:, -1] * (-log_tail).exp()
-        alpha = (1 - ratio).masked_fill(rare, 0)
-        correction = (ratio[:, None] * log_q.exp() - p[:, :-1]).masked_fill(rare[:, None], 0)
-        kl.masked_fill_(rare, 0)
-
-    # Supply dKL/dLSE = alpha and dKL/dz_top = (1-alpha)q_top - p_top.
-    # Subtract before scaling to preserve the forward value even for large ratios.
-    kd = kl + alpha * (lse - lse.detach()) + (correction * (top - top.detach())).sum(-1)
-    ce = ce.masked_fill(rare, 0) if ce_weight > 0 else torch.zeros_like(ce)
-    loss = (ce_weight * ce + kl_weight * kd).mean()
-    ce_mean, kl_mean = ce.detach().mean(), kl.mean()
-    if rare.any():
-        idx = rare.nonzero().flatten()
-        exact, exact_ce, exact_kl = _TiledLinearCEBucketKDFn.apply(
-            h[idx], w, targets[idx], ids[idx], lp[idx], tail[idx],
-            ce_weight, kl_weight, 1.0, tile_size,
-        )
-        fraction = len(idx) / len(h)
-        loss = loss + fraction * exact
-        ce_mean = ce_mean + fraction * exact_ce
-        kl_mean = kl_mean + fraction * exact_kl
-    return loss, ce_mean, kl_mean
+        # CPU reference callers can use the exact cancellation-free reduction.
+        exact = not x.is_cuda and bool(mass.amax() > -1e-3)
+        log_tail = _log1mexp_neg(mass).clamp_min(math.log(1e-4))
+        teacher = _distribution(lp, tail, True)
+        value, kl, score = _divergence(teacher, torch.cat((log_q, log_tail[:, None]), -1), kind, beta)
+        weights = _row_weights(kl, offsets, difficulty, sequence_length)
+        ratio = (score[:, -1] / log_tail.exp().clamp_min(1e-4)).clamp(-1e4, 1e4)
+        alpha = (ratio - score.sum(-1)).clamp(-1e4, 1e4)
+        correction = score[:, :-1] - ratio[:, None] * log_q.exp()
+    if exact:
+        return tiled_linear_ce_bucket_kd(h, w, targets, ids, lp, tail, ce_weight, kl_weight,
+                                         tile_size=tile_size, kd_divergence=kind, jsd_beta=beta,
+                                         chunk_offset_weights=offsets, kl_difficulty_weight=difficulty,
+                                         sequence_length=sequence_length)
+    kd = value + alpha * (lse - lse.detach()) + (correction * (top - top.detach())).sum(-1)
+    ce = ce if ce_weight else torch.zeros_like(ce)
+    loss = ((ce_weight * ce + kl_weight * kd) * weights).mean()
+    return loss, (ce.detach() * weights).mean(), (value * weights).mean()
 
 
 def tiled_linear_ce_bucket_kd(
@@ -726,6 +572,11 @@ def tiled_linear_ce_bucket_kd(
     temperature: float = 1.0,
     tile_size: int = 32,
     use_cce: bool = False,
+    kd_divergence: str = "forward_kl",
+    jsd_beta: float = 0.25,
+    chunk_offset_weights: tuple[float, ...] | torch.Tensor | None = None,
+    kl_difficulty_weight: bool = False,
+    sequence_length: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute exact CE + top-K/tail bucket KD via tiled lm_head projection.
 
@@ -757,6 +608,7 @@ def tiled_linear_ce_bucket_kd(
             return _cce_bucket_kd(
                 hiddens, lm_head_weight, targets, topk_ids, topk_logprobs, log_tail,
                 ce_weight, kl_weight, tile_size, linear_cross_entropy,
+                kd_divergence, jsd_beta, chunk_offset_weights, kl_difficulty_weight, sequence_length,
             )
     return _TiledLinearCEBucketKDFn.apply(
         hiddens,
@@ -768,7 +620,8 @@ def tiled_linear_ce_bucket_kd(
         float(ce_weight),
         float(kl_weight),
         float(temperature),
-        int(tile_size),
+        int(tile_size), kd_divergence, jsd_beta, chunk_offset_weights,
+        kl_difficulty_weight, sequence_length, None,
     )
 
 
@@ -785,6 +638,11 @@ def tiled_linear_dense_ce_kd(
     tile_size: int = 32,
     shared_head: bool = False,
     compile_t1: bool = True,
+    kd_divergence: str = "forward_kl",
+    jsd_beta: float = 0.25,
+    chunk_offset_weights: tuple[float, ...] | torch.Tensor | None = None,
+    kl_difficulty_weight: bool = False,
+    sequence_length: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute exact CE + dense forward KL via tiled lm_head projection.
 
@@ -800,6 +658,13 @@ def tiled_linear_dense_ce_kd(
         raise ValueError(f"tile_size must be >= 1, got {tile_size}")
     if hiddens.shape[0] == 0:
         return _empty_loss_result(hiddens, lm_head_weight)
+    if kd_divergence != "forward_kl" or chunk_offset_weights is not None or kl_difficulty_weight:
+        dense = (teacher_logits, teacher_hiddens, teacher_lm_head_weight) if (
+            teacher_logits is not None or (teacher_hiddens is not None and teacher_lm_head_weight is not None)
+        ) else None
+        return _TiledLinearCEBucketKDFn.apply(
+            hiddens, lm_head_weight, targets, None, None, None, ce_weight, kl_weight, temperature,
+            tile_size, kd_divergence, jsd_beta, chunk_offset_weights, kl_difficulty_weight, sequence_length, dense)
     return _TiledLinearDenseCEKDFn.apply(
         hiddens,
         lm_head_weight,

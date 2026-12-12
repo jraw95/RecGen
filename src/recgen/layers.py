@@ -43,15 +43,110 @@ def get_fused_kernel_status() -> dict[str, bool]:
     }}
 
 
-def _packed_linear(x, *layers):
-    # Concatenation stays in the graph so each original leaf receives its gradient.
-    if any(type(layer) is not nn.Linear for layer in layers):
-        return None
-    biases = [layer.bias for layer in layers]
-    if any(b is None for b in biases) and not all(b is None for b in biases):
-        return None
-    bias = None if biases[0] is None else torch.cat(biases)
-    return F.linear(x, torch.cat([layer.weight for layer in layers]), bias)
+@lru_cache(None)
+def _window_flash():
+    for package in ("flash_attn_interface", "flash_attn"):
+        try:
+            return import_module(package).flash_attn_func
+        except (ImportError, OSError, AttributeError):
+            continue
+    return None
+
+
+def _window_attention(q, k, v, window):
+    flash = _window_flash()
+    if flash is not None:
+        try:
+            out = flash(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                        causal=True, window_size=(window - 1, 0))
+            return out.transpose(1, 2)
+        except (TypeError, RuntimeError, AssertionError, ValueError) as exc:
+            if isinstance(exc, torch.OutOfMemoryError):
+                raise
+    return None
+
+
+def _quantize_fp8(x):
+    scale = x.detach().abs().amax().float().clamp_min(1e-12) / 448
+    return (x.float() / scale).clamp_(-448, 448).to(torch.float8_e4m3fn), scale
+
+
+def _frozen_mm(x, weight, scale):
+    flat = x.reshape(-1, x.size(-1))
+    if (flat.is_cuda and torch.version.hip is None and hasattr(torch, "_scaled_mm")
+            and torch.cuda.get_device_capability(x.device)[0] >= 9
+            and all(size % 16 == 0 for size in weight.shape) and len(flat) % 16 == 0):
+        try:
+            quant, sx = _quantize_fp8(flat.contiguous())
+            result = torch._scaled_mm(quant, weight.contiguous().t(),
+                                      scale_a=sx.view(1), scale_b=scale.view(1),
+                                      out_dtype=x.dtype)
+            if isinstance(result, tuple):
+                result = result[0]
+            return result.view(*x.shape[:-1], weight.size(0))
+        except (TypeError, RuntimeError) as exc:
+            if isinstance(exc, torch.OutOfMemoryError):
+                raise
+    return F.linear(x, (weight.float() * scale).to(x.dtype))
+
+
+class _FrozenMM(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, scale):
+        ctx.save_for_backward(weight, scale)
+        return _frozen_mm(x, weight, scale)
+
+    @staticmethod
+    def backward(ctx, grad):
+        weight, scale = ctx.saved_tensors
+        return _frozen_mm(grad, weight.t(), scale), None, None
+
+
+class FrozenFP8Linear(nn.Module):
+    """Static tensorwise E4M3 weights. Only the activation receives gradients."""
+
+    def __init__(self, layer: nn.Linear):
+        super().__init__()
+        self.in_features, self.out_features = layer.in_features, layer.out_features
+        self.input_dtype = layer.weight.dtype
+        w, scale = _quantize_fp8(layer.weight.detach())
+        self.register_buffer("weight_fp8", w)
+        self.register_buffer("scale", scale)
+        self.register_buffer("bias", None if layer.bias is None else layer.bias.detach())
+        self.train(layer.training)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        if prefix + "weight" in state_dict:
+            w, scale = _quantize_fp8(state_dict.pop(prefix + "weight"))
+            state_dict[prefix + "weight_fp8"] = w
+            state_dict[prefix + "scale"] = scale
+        super()._load_from_state_dict(state_dict, prefix, *args)
+
+    @property
+    def weight(self):
+        return (self.weight_fp8.float() * self.scale).to(self.input_dtype)
+
+    def forward(self, x):
+        if x.is_cuda and torch.is_autocast_enabled():
+            x = x.to(torch.get_autocast_dtype("cuda"))
+        y = _FrozenMM.apply(x, self.weight_fp8, self.scale)
+        return y if self.bias is None else y + self.bias.to(y.dtype)
+
+
+def freeze_fp8_linears(model: nn.Module) -> int:
+    """Replace frozen backbone projections, including the bases of LoRA wrappers."""
+    count = 0
+    # Keep names only so each replaced full-precision weight can be reclaimed immediately.
+    names = [name for name, layer in model.named_modules(remove_duplicate=False)
+             if type(layer) is nn.Linear and not any(p.requires_grad for p in layer.parameters())
+             and ("layers" in name.split(".") or name.split(".")[-1] == "base")
+             and not any(t in name for t in ("lm_head", "embed", "chunker", "converter", "adapter", "mtp"))]
+    for name in names:
+        layer = model.get_submodule(name)
+        if type(layer) is nn.Linear:
+            model.set_submodule(name, FrozenFP8Linear(layer))
+            count += 1
+    return count
 
 
 class RMSNorm(nn.Module):
@@ -64,7 +159,7 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if _FUSED_KERNELS and x.is_cuda and (op := _liger_op("rms_norm")):
-            return op.apply(x, self.weight, self.eps, 0.0, "gemma", False)
+            return op.apply(x, self.weight.to(x.dtype), self.eps, 0.0, "gemma", False)
         orig_dtype = x.dtype
         x_f32 = x.float()
         inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
@@ -220,10 +315,22 @@ class LoRALinear(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Pure BF16 adapters must round once, at the same point as a BF16 export.
         # Mixed-precision training keeps FP32 masters and the low-rank GEMMs below.
-        if (self.base.weight.dtype == self.lora_a.dtype == self.lora_b.dtype == torch.bfloat16
-                and (not self.training or isinstance(self.dropout, nn.Identity))):
+        base_dtype = self.base.input_dtype if isinstance(self.base, FrozenFP8Linear) else self.base.weight.dtype
+        pure_bf16 = base_dtype == self.lora_a.dtype == self.lora_b.dtype == torch.bfloat16
+        if not self.training and pure_bf16 and not isinstance(self.base, FrozenFP8Linear):
             return F.linear(x.bfloat16(), self.merged_weight(), self.base.bias)
-        out = self.base(x.to(self.base.weight.dtype) if x.dtype != self.base.weight.dtype else x)
+        if (pure_bf16 and x.device.type == "cpu" and isinstance(self.dropout, nn.Identity)
+                and isinstance(self.base, nn.Linear)):
+            # Match CPU BF16 export rounding with bounded output stripes.
+            width = max(1, min(32, self.out_features // 2))
+            parts = []
+            for start in range(0, self.out_features, width):
+                sl = slice(start, start + width)
+                delta = (self.lora_b[sl].float() @ self.lora_a.float()) * self.scaling
+                bias = self.base.bias[sl] if self.base.bias is not None else None
+                parts.append(F.linear(x.bfloat16(), (self.base.weight[sl].float() + delta).bfloat16(), bias))
+            return torch.cat(parts, -1)
+        out = self.base(x.to(base_dtype))
         dx = self.dropout(x)
         # Astra-8 P2 #6: only FP16 risks pre-scaling overflow (max 65504); BF16 shares FP32's
         # exponent range, so running BF16 directly keeps LoRA on Tensor Cores without FP32 casts.
@@ -252,6 +359,74 @@ class LoRALinear(nn.Module):
         if self.base.bias is not None:
             merged.bias = nn.Parameter(self.base.bias.detach().clone())
         return merged.train(self.training)
+
+
+class _Adapter(nn.Module):
+    def __init__(self, layer):
+        super().__init__()
+        self.lora_a, self.lora_b = layer.lora_a, layer.lora_b
+        self.dropout, self.scaling = layer.dropout, layer.scaling
+
+    def forward(self, x):
+        return F.linear(F.linear(self.dropout(x).to(self.lora_a.dtype), self.lora_a), self.lora_b) * self.scaling
+
+
+class PackedLoRA(nn.Module):
+    """One base GEMM, preserving each projection's independent low-rank factors."""
+
+    def __init__(self, base, layers):
+        super().__init__()
+        self.base = base
+        self.adapters = nn.ModuleList(_Adapter(layer) for layer in layers)
+
+    def forward(self, x):
+        dtype = self.base.input_dtype if isinstance(self.base, FrozenFP8Linear) else self.base.weight.dtype
+        out = self.base(x.to(dtype))
+        return out + torch.cat([a(x) for a in self.adapters], -1).to(out.dtype)
+
+    def merged_weight(self):
+        weight = self.base.weight
+        delta = torch.cat([(a.lora_b.float() @ a.lora_a.float()) * a.scaling for a in self.adapters])
+        return (weight.float() + delta).to(weight.dtype)
+
+    @property
+    def in_features(self):
+        return self.base.in_features
+
+    @property
+    def out_features(self):
+        return self.base.out_features
+
+    def merge_to_linear(self):
+        return LoRALinear.merge_to_linear(self)
+
+
+@torch.no_grad()
+def pack_projections(module):
+    """Physically pack once, before optimizer construction and FP8 conversion."""
+    if isinstance(module, CausalSelfAttention):
+        name, keys = "qkv_proj", ("q_proj", "k_proj", "v_proj")
+    else:
+        name, keys = "gate_up_proj", ("gate_proj", "up_proj")
+    if hasattr(module, name):
+        return
+    layers = [getattr(module, key) for key in keys]
+    lora = all(isinstance(layer, LoRALinear) for layer in layers)
+    bases = [layer.base for layer in layers] if lora else layers
+    if not all(type(layer) is nn.Linear for layer in bases):
+        return  # Partial LoRA targeting keeps independent projections.
+    first = bases[0]
+    if any((b.bias is None) != (first.bias is None) or b.weight.requires_grad != first.weight.requires_grad
+           for b in bases):
+        return
+    packed = nn.Linear(first.in_features, sum(b.out_features for b in bases),
+                       bias=first.bias is not None, device="meta")
+    packed.weight = nn.Parameter(torch.cat([b.weight for b in bases]), first.weight.requires_grad)
+    if first.bias is not None:
+        packed.bias = nn.Parameter(torch.cat([b.bias for b in bases]), first.bias.requires_grad)
+    setattr(module, name, (PackedLoRA(packed, layers) if lora else packed).train(module.training))
+    for key in keys:
+        setattr(module, key, nn.Identity())
 
 
 def _split_flash_attention(q, k, v):
@@ -437,8 +612,8 @@ class CausalSelfAttention(nn.Module):
         packed = None
         if self._qkv_packed is not None:
             packed = self._qkv_packed(x)
-        elif self.enable_packed_projections:
-            packed = _packed_linear(x, self.q_proj, self.k_proj, self.v_proj)
+        elif hasattr(self, "qkv_proj"):
+            packed = self.qkv_proj(x)
         if packed is not None:
             q_flat, k_flat, v_flat = packed.split(self._qkv_dims, dim=-1)
             q = q_flat.view(bsz, seq_len, self.num_heads, self.head_dim)
@@ -458,6 +633,8 @@ class CausalSelfAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
+        if use_cache and torch.compiler.is_compiling():
+            rope_cache = None
         key = (past_len, seq_len, q.dtype, q.device)
         if rope_cache is not None and key in rope_cache:
             cos, sin = rope_cache[key]
@@ -505,7 +682,12 @@ class CausalSelfAttention(nn.Module):
                 q, k_full, v_full, attn_mask=None, dropout_p=dropout_p, is_causal=True, enable_gqa=use_gqa
             )
         else:
-            attn_out = _continuation_attention(q, k_full, v_full, sliding_window, dropout_p)
+            attn_out = None
+            if (self.training and not use_cache and sliding_window and not dropout_p
+                    and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16)):
+                attn_out = _window_attention(q, k_full, v_full, sliding_window)
+            if attn_out is None:
+                attn_out = _continuation_attention(q, k_full, v_full, sliding_window, dropout_p)
 
         # Keep all keys/values and causal attention, but skip discarded rows
         # before the output projection, residual, MLP and final normalization.
@@ -553,8 +735,8 @@ class SwiGLUMLP(nn.Module):
         packed = None
         if self._gate_up_packed is not None:
             packed = self._gate_up_packed(x)
-        elif self.enable_packed_projections:
-            packed = _packed_linear(x, self.gate_proj, self.up_proj)
+        elif hasattr(self, "gate_up_proj"):
+            packed = self.gate_up_proj(x)
         g, u = packed.chunk(2, dim=-1) if packed is not None else (self.gate_proj(x), self.up_proj(x))
         if _FUSED_KERNELS and x.is_cuda and (op := _liger_op("swiglu")):
             return self.down_proj(op.apply(g, u))
@@ -685,7 +867,7 @@ class CausalTransformerStack(nn.Module):
             for parent in (block.self_attn, block.mlp):
                 for name in list(parent._modules.keys()):
                     mod = parent._modules[name]
-                    if isinstance(mod, LoRALinear):
+                    if isinstance(mod, (LoRALinear, PackedLoRA)):
                         parent._modules[name] = mod.merge_to_linear()
                         merged_count += 1
         return merged_count
@@ -718,7 +900,7 @@ class CausalTransformerStack(nn.Module):
             win = self.cfg.window_for_layer(idx)
             layer_cache = cache.layers[idx] if (use_cache and cache is not None) else None
             trim = query_slice if idx == self.cfg.num_layers - 1 else None
-            if self.gradient_checkpointing and self.training and not use_cache:
+            if self.gradient_checkpointing and self.training and torch.is_grad_enabled() and not use_cache:
                 h = checkpoint(
                     lambda inp, _layer=layer, _win=win, _trim=trim: _layer(
                         inp, self.rope, None, False, sliding_window=_win,

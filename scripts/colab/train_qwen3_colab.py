@@ -48,9 +48,14 @@ if str(ROOT / "src") not in sys.path:
 from recgen.config import LoRAConfig, RecGenConfig
 from recgen.convert import ConversionSpec, convert_from_hf_causal_lm
 from recgen.distill import compute_boundary_matching_loss
-from recgen.layers import LoRALinear, RMSNorm
+from recgen.layers import FrozenFP8Linear, LoRALinear, PackedLoRA, RMSNorm, freeze_fp8_linears
+from recgen.muon import HybridMuon
 from recgen.model import RecGenModel, cosine_distance_loss
 from recgen.teacher_cache import (
+    AsyncTeacherCachePrefetcher,
+    capture_teacher_taps,
+    prepend_bos_tokens,
+    tap_projection,
     CachedTeacherBatch,
     CachedTeacherBatchIterator,
     compute_teacher_topk_and_tail,
@@ -275,7 +280,47 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Build tiny random Qwen3Config teacher + synthetic corpus on CPU, run 4 steps "
                         "including staged unfreezing + on-policy rollout + eval + stripped BF16 export.")
 
+    p.add_argument("--optimizer-mode", choices=("adamw", "hybrid_muon"), default="adamw")
+    p.add_argument("--muon-lr", type=float, default=0.02)
+    p.add_argument("--muon-momentum", type=float, default=0.95)
+    p.add_argument("--muon-ns-steps", type=int, default=5)
+    p.add_argument("--muon-wd", type=float, default=0.01)
+    p.add_argument("--prepend-bos", action="store_true")
+    p.add_argument("--eval-only-gc", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--tap-jl-dim", type=int, default=512)
+    p.add_argument("--tap-jl-seed", type=int, default=42)
+    p.add_argument("--tap-loss-weights")
+    p.add_argument("--chunk-offset-weights")
+    p.add_argument("--chunk-offset-weights-final")
+    p.add_argument("--kd-divergence", choices=("forward_kl", "skew_jsd"), default="forward_kl")
+    p.add_argument("--jsd-beta", type=float, default=0.25)
+    p.add_argument("--jsd-beta-start", type=float, default=0.5)
+    p.add_argument("--kl-difficulty-weight", action="store_true")
+    p.add_argument("--p2b-swa-snapshots", type=int, default=0)
     a = p.parse_args(argv)
+    if a.eval_only_gc is None and a.device != "auto":
+        a.eval_only_gc = a.device.startswith("cuda")
+    for key in ("tap_loss_weights", "chunk_offset_weights", "chunk_offset_weights_final"):
+        raw = getattr(a, key)
+        if raw is not None:
+            try:
+                values = tuple(map(float, raw.split(",")))
+            except ValueError:
+                p.error(f"Invalid comma-separated weights for {key}")
+            if not all(math.isfinite(v) and v >= 0 for v in values) or sum(values) <= 0:
+                p.error(f"{key} must have non-negative finite values and positive sum")
+            if key.startswith("chunk") and len(values) != 4:
+                p.error("Expected four chunk offsets")
+            setattr(a, key, values)
+    if a.kd_divergence == "skew_jsd":
+        if not (0 < a.jsd_beta < 1 and 0 < a.jsd_beta_start < 1):
+            p.error("skew_jsd requires jsd_beta and jsd_beta_start strictly inside (0, 1) for non-zero KD gradients")
+    elif not (0 <= a.jsd_beta <= 1 and 0 <= a.jsd_beta_start <= 1):
+        p.error("JSD beta must lie in [0,1]")
+    if a.p2b_swa_snapshots < 0 or a.tap_jl_dim <= 0:
+        p.error("Expected nonnegative snapshot count and positive tap dimension")
+    if a.muon_lr <= 0 or a.muon_wd < 0 or a.muon_ns_steps < 1 or not 0 <= a.muon_momentum < 1:
+        p.error("Invalid Muon hyperparameters")
     wsd = a.curriculum_mode == "wsd_12_48_40"
     online = a.teacher_cache_dir is None
     defaults = dict(
@@ -1192,6 +1237,9 @@ def apply_fp8_training_to_backbones(m: nn.Module, device: torch.device, recipe: 
             raise RuntimeError(
                 f"--fp8-training requires CUDA SM89+ (Ada/Hopper/Blackwell); detected SM{major}{minor}."
             )
+    frozen = freeze_fp8_linears(m)
+    if not any(fp8_backbone_module_filter(mod, name) for name, mod in m.named_modules()):
+        return frozen
     if recipe == "te":
         try:
             import transformer_engine.pytorch as te
@@ -1202,7 +1250,7 @@ def apply_fp8_training_to_backbones(m: nn.Module, device: torch.device, recipe: 
         # MXFP8 requires Blackwell. Hopper uses delayed scaling.
         mx = getattr(te_recipe, "MXFP8BlockScaling", None)
         m._te_recipe = mx() if mx and torch.cuda.get_device_capability(device)[0] >= 10 else DelayedScaling()
-        return _convert_te(m, te)
+        return frozen + _convert_te(m, te)
     try:
         from torchao.float8 import Float8LinearConfig, convert_to_float8_training  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -1212,13 +1260,18 @@ def apply_fp8_training_to_backbones(m: nn.Module, device: torch.device, recipe: 
     eligible = sum(1 for name, mod in m.named_modules() if fp8_backbone_module_filter(mod, name))
     cfg = Float8LinearConfig.from_recipe_name("rowwise") if recipe == "rowwise" else Float8LinearConfig()
     convert_to_float8_training(m, config=cfg, module_filter_fn=fp8_backbone_module_filter)
-    return eligible
+    return frozen + eligible
 
 
 def compile_transformer_backbones(m: RecGenModel, teacher: nn.Module) -> int:
     """Apply in-place block-level `torch.compile(dynamic=True)` preserving exact state_dict keys."""
     if not hasattr(nn.Module, "compile"):
         return 0
+    config = torch._dynamo.config
+    if hasattr(config, "accumulated_recompile_limit"):
+        config.accumulated_recompile_limit = max(getattr(config, "accumulated_recompile_limit", 256), 1024)
+    elif hasattr(config, "accumulated_cache_size_limit"):
+        config.accumulated_cache_size_limit = max(config.accumulated_cache_size_limit, 1024)
     compiled = 0
     for stack in list(m.encoders) + list(m.decoders) + ([m.early_token_decoder] if m.early_token_decoder is not None else []):
         layers = getattr(stack, "layers", None)
@@ -1245,44 +1298,45 @@ def export_merged_bf16_state_dict(
     When `strip_embeddings=True`, omits frozen `enc_embed.weight`, `dec_embed.weight`, and
     `lm_head.weight` (saving 311-622 MB on Colab exports).
     """
-    lora_prefixes: dict[str, LoRALinear] = {}
-    for mod_name, mod in m.named_modules():
-        if isinstance(mod, LoRALinear):
-            lora_prefixes[mod_name] = mod
+    out, unique = {}, {}
+    packed = {}
+    merged = set()
+    static_buffers = set()
+    for name, mod in m.named_modules(remove_duplicate=False):
+        if hasattr(mod, "qkv_proj") and hasattr(mod, "_qkv_dims"):
+            packed[name + ".qkv_proj"] = (("q_proj", "k_proj", "v_proj"), mod._qkv_dims)
+        if hasattr(mod, "gate_up_proj") and hasattr(mod, "intermediate_size"):
+            packed[name + ".gate_up_proj"] = (("gate_proj", "up_proj"), (mod.intermediate_size,) * 2)
+        if isinstance(mod, (LoRALinear, PackedLoRA)):
+            merged.add(name)
+            out[name + ".weight"] = mod.merged_weight().to(device="cpu", dtype=torch.bfloat16)
+            if mod.base.bias is not None:
+                out[name + ".bias"] = mod.base.bias.detach().to(device="cpu", dtype=torch.bfloat16)
+        elif isinstance(mod, FrozenFP8Linear):
+            static_buffers.update((name + ".weight_fp8", name + ".scale"))
+            if name.removesuffix(".base") not in merged:
+                out[name + ".weight"] = mod.weight.to(device="cpu", dtype=torch.bfloat16)
 
-    raw_sd = m.state_dict()
-    unique: dict[tuple[int, tuple[int, ...], tuple[int, ...]], torch.Tensor] = {}
-    out: dict[str, torch.Tensor] = {}
-    handled_lora: set[str] = set()
-
-    for name, tensor in raw_sd.items():
+    for name, tensor in m.state_dict().items():
+        if name.endswith("_extra_state") or name in static_buffers:
+            continue
+        if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
+            continue
         if strip_embeddings and name in STRIPPED_EMBED_KEYS:
             continue
-
-        # Check if this parameter belongs to a LoRALinear wrapper
-        matched_prefix = None
-        for pref in lora_prefixes:
-            if name.startswith(pref + "."):
-                matched_prefix = pref
-                break
-
-        if matched_prefix is not None:
-            if matched_prefix in handled_lora:
-                continue
-            handled_lora.add(matched_prefix)
-            mod = lora_prefixes[matched_prefix]
-            delta = (mod.lora_b.detach().float() @ mod.lora_a.detach().float()) * float(mod.scaling)
-            merged_w = (mod.base.weight.detach().float() + delta).to(device="cpu", dtype=torch.bfloat16)
-            out[f"{matched_prefix}.weight"] = merged_w
-            if mod.base.bias is not None:
-                out[f"{matched_prefix}.bias"] = mod.base.bias.detach().to(device="cpu", dtype=torch.bfloat16)
+        if any(name.startswith(prefix + ".") for prefix in merged):
             continue
-
         key = (tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()))
         if key not in unique:
             unique[key] = tensor.detach().to(device="cpu", dtype=torch.bfloat16)
         out[name] = unique[key]
 
+    for path, (names, dims) in packed.items():
+        for suffix in ("weight", "bias"):
+            value = out.pop(f"{path}.{suffix}", None)
+            if value is not None:
+                for key, part in zip(names, value.split(dims)):
+                    out[f"{path.rsplit('.', 1)[0]}.{key}.{suffix}"] = part
     return out
 
 
@@ -1307,9 +1361,14 @@ def append_jsonl(path: Path, record: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _bf16_master(name, param):
+    return (param.ndim == 2 and name.startswith(("encoders.", "decoders.", "early_token_decoder."))
+            and name.endswith(".weight") and "adapter" not in name)
+
+
 def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.Optimizer, list[nn.Parameter]]:
     """Build AdamW with separate groups: bridges, decoder, encoder, lora."""
-    grouped: dict[tuple[str, float], list[nn.Parameter]] = defaultdict(list)
+    grouped: dict[tuple[str, float, bool], list[nn.Parameter]] = defaultdict(list)
     backbone_params: list[nn.Parameter] = []
 
     wsd = getattr(a, "curriculum_mode", None) == "wsd_12_48_40"
@@ -1337,7 +1396,10 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
         else:
             group = "bridges"
         wd = a.weight_decay if p.ndim >= 2 else 0.0
-        grouped[(group, wd)].append(p)
+        muon = (getattr(a, "optimizer_mode", "adamw") == "hybrid_muon" and p.ndim == 2
+                and (name.endswith((".lora_a", ".lora_b"))
+                     or name.startswith(("chunkers.", "converters.", "dec_token_adapter."))))
+        grouped[(group, wd, muon)].append(p)
 
     lr_map = {
         "bridges": a.lr_bridges,
@@ -1351,7 +1413,12 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
         "lora_dec_mid": 1.5e-4,
     }
     param_groups = []
-    for (gname, wd), params in grouped.items():
+    muon_groups = []
+    for (gname, wd, muon), params in grouped.items():
+        if muon:
+            muon_groups.append(dict(name=gname, params=params, peak=a.muon_lr, lr=a.muon_lr,
+                                    weight_decay=a.muon_wd, muon=True))
+            continue
         peak = lr_map[gname]
         param_groups.append(
             dict(name=gname, params=params, peak=peak, lr=peak, weight_decay=wd)
@@ -1362,10 +1429,9 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
         if opt_name != "adamw8bit" or not m.lm_head.weight.is_cuda:
             raise ValueError("--bf16-sr requires CUDA and --optimizer adamw8bit")
         from torchao.optim import AdamW8bit
-        for group in param_groups:
-            for param in group["params"]:
-                if param.ndim >= 2:
-                    param.data = param.data.bfloat16()
+        for name, param in m.named_parameters():
+            if param.requires_grad and _bf16_master(name, param):
+                param.data = param.data.bfloat16()
         opt = AdamW8bit(param_groups, betas=(0.9, 0.95), eps=1e-8, bf16_stochastic_round=True)
     elif opt_name == "adamw8bit":
         try:
@@ -1376,6 +1442,8 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
     else:
         use_fused = m.lm_head.weight.is_cuda
         opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
+    if muon_groups:
+        opt = HybridMuon(opt, muon_groups, a.muon_momentum, a.muon_ns_steps)
     return opt, backbone_params
 
 
@@ -1394,6 +1462,8 @@ def _merge_mid_adapters(m: RecGenModel, opt: torch.optim.Optimizer, a: argparse.
             for param in group["params"]:
                 param.requires_grad_(True)
                 state = opt.state.get(param, {})
+                if "momentum_buffer" in state:
+                    state["momentum_buffer"].zero_()
                 if "exp_avg" in state:
                     if getattr(a, "bf16_sr", False):
                         # torchao quantized buffers implement copy_ but not zero_.
@@ -1410,18 +1480,20 @@ def _merge_mid_adapters(m: RecGenModel, opt: torch.optim.Optimizer, a: argparse.
     interior = m.decoders[0].layers[1:-1]
     for block in interior:
         for name, mod in list(block.named_modules()):
-            if isinstance(mod, LoRALinear):
+            if isinstance(mod, (LoRALinear, PackedLoRA)):
                 block.set_submodule(name, mod.merge_to_linear())
         block.float().requires_grad_(True)
         if getattr(a, "bf16_sr", False):
-            for param in block.parameters():
-                if param.ndim >= 2:
+            for name, param in block.named_parameters():
+                if _bf16_master("decoders." + name, param):
                     param.data = param.data.bfloat16()
     if a.fp8_training and len(interior):
         # Restrict torchao conversion to the new projections. Keep existing FP8 modules intact.
         scope = nn.Module()
         scope.layers = interior
         count = apply_fp8_training_to_backbones(scope, m.lm_head.weight.device, a.fp8_recipe)
+        if getattr(m, "_te_recipe", None) is None:
+            m._te_recipe = getattr(scope, "_te_recipe", None)
         print(f"[fp8] enabled training on {count} merged decoder projections", flush=True)
 
     peak = a.lr_decoder * a.p2_merged_lr_scale
@@ -1429,7 +1501,8 @@ def _merge_mid_adapters(m: RecGenModel, opt: torch.optim.Optimizer, a: argparse.
     for param in interior.parameters():
         grouped[a.weight_decay if param.ndim >= 2 else 0.0].append(param)
     for wd, params in grouped.items():
-        opt.add_param_group(dict(name="decoder_mid", params=params, peak=peak, lr=peak, weight_decay=wd))
+        add_group = opt.add_adam_group if isinstance(opt, HybridMuon) else opt.add_param_group
+        add_group(dict(name="decoder_mid", params=params, peak=peak, lr=peak, weight_decay=wd))
 
 
 def transition_p1b_to_p2(m: RecGenModel, opt: torch.optim.Optimizer, a: argparse.Namespace) -> None:
@@ -1610,27 +1683,10 @@ def autocast_ctx(x: torch.Tensor, amp_dtype: torch.dtype = torch.bfloat16):
 
 
 @torch.no_grad()
-def teacher_targets(teacher: nn.Module, x: torch.Tensor, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
-    phys = len(teacher.model.layers)
-    target_loop = layer // phys
-    phys_idx = layer % phys
-    captured: list[torch.Tensor] = []
-
-    def hook(_, _inputs, output):
-        h = output[0] if isinstance(output, tuple) else output
-        captured.append(h[:, 3::4].contiguous())
-
-    handle = teacher.model.layers[phys_idx].register_forward_hook(hook)
-    try:
+def teacher_targets(teacher: nn.Module, x: torch.Tensor, layer: int, tap_layers=()):
+    with capture_teacher_taps(teacher.model.layers, tap_layers or (layer,)) as capture, capture() as captured:
         h = teacher.model(input_ids=x, use_cache=False).last_hidden_state
-    finally:
-        handle.remove()
-    if target_loop >= len(captured):
-        raise RuntimeError(
-            f"teacher_targets(layer={layer}): expected loop {target_loop} on physical layer {phys_idx}, "
-            f"but hook captured only {len(captured)} pass(es)."
-        )
-    return h, captured[target_loop]
+    return h, captured if tap_layers else captured[layer]
 
 
 @torch.no_grad()
@@ -1679,6 +1735,7 @@ def student_forward_packed(
     m: RecGenModel,
     x: torch.Tensor,
     frozen_encoder: bool = False,
+    tap_outputs: list[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Run grounded L=1 parallel student forward pass.
 
@@ -1689,10 +1746,12 @@ def student_forward_packed(
     has_taps = bool(getattr(m.config, "encoder_tap_layers", ()))
     has_mtp = int(getattr(m.config, "mtp_draft_steps", 0)) > 0
 
-    if frozen_encoder:
-        with torch.no_grad():
+    if frozen_encoder or tap_outputs is not None:
+        with torch.no_grad() if frozen_encoder else nullcontext():
             states, taps = m._encode_blocks(x, return_top_taps=True)
             top = states[-1]
+            if tap_outputs is not None and taps:
+                tap_outputs.extend(taps)
         start = m.start_latent.to(top.dtype).expand(x.shape[0], 1, -1)
         cond = torch.cat((start, top[:, :-1]), dim=1)
         cond_taps = [torch.cat((start, t[:, :-1]), dim=1) for t in taps] if taps else None
@@ -1726,6 +1785,21 @@ def verify_shared_head(m: RecGenModel, teacher: nn.Module, requested: bool) -> b
     return bool(torch.equal(m.lm_head.weight, teacher.lm_head.weight))
 
 
+def _has_eval_mode_effect(model):
+    for mod in model.modules():
+        if isinstance(mod, (nn.modules.batchnorm._BatchNorm, nn.modules.instancenorm._InstanceNorm,
+                            nn.RReLU)):
+            return True
+        if isinstance(mod, nn.modules.dropout._DropoutNd) and mod.p > 0:
+            return True
+        if getattr(getattr(mod, "cfg", None), "dropout", 0):
+            return True
+        if isinstance(mod, (nn.MultiheadAttention, nn.RNNBase)) and mod.dropout:
+            return True
+    return False
+
+
+@torch.compiler.disable
 @torch.no_grad()
 def generate_onpolicy_rollouts(
     m: RecGenModel,
@@ -1735,8 +1809,9 @@ def generate_onpolicy_rollouts(
     temperature: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Generate student continuations of length `gen_len` with strict post-EOS masking."""
-    prev_training = m.training
-    m.eval()
+    switch = m.training and _has_eval_mode_effect(m)
+    if switch:
+        m.eval()
     try:
         seq, _ = m.generate(
             prompts,
@@ -1746,7 +1821,8 @@ def generate_onpolicy_rollouts(
             eos_token_id=eos_id,
         )
     finally:
-        m.train(prev_training)
+        if switch:
+            m.train(True)
 
     p_len = prompts.shape[1]
     target_len = p_len + gen_len
@@ -1805,6 +1881,35 @@ def clip_optimizer_groups(opt: torch.optim.Optimizer, max_norm: float, device: t
     return torch.stack(norms).norm() if norms else torch.zeros((), device=device)
 
 
+class TapAlignment:
+    """Match logical layer numbers and project both sides with one shared basis."""
+
+    def __init__(self, m, weights, layer, dim, seed, cache=None):
+        self.layers = tuple(m.config.encoder_tap_layers)
+        if not self.layers or self.layers[-1] != layer or len(weights) != len(self.layers):
+            raise ValueError("--tap-loss-weights must match encoder taps ending at the boundary layer")
+        self.weights = tuple(v / sum(weights) for v in weights)
+        if cache is not None:
+            if cache.tap_layers != self.layers:
+                raise ValueError("Cache tap indices differ from encoder taps")
+            dim, seed = cache.meta["tap_jl_dim"], cache.meta["tap_jl_seed"]
+        self.projection = tap_projection(m.config.encoders[-1].hidden_size, dim, seed).to(m.lm_head.weight.device)
+
+    def loss(self, student, teacher, *, cached):
+        if not teacher or not student or len(student) != len(self.layers):
+            raise ValueError("Missing multi-layer boundary targets")
+        with torch.autocast(self.projection.device.type, enabled=False):
+            loss = 0.
+            for i, s, w in zip(self.layers, student, self.weights):
+                t = teacher[i]
+                if i != self.layers[-1]:
+                    s = s.float() @ self.projection
+                    if not cached:
+                        t = t.float() @ self.projection
+                loss = loss + w * compute_boundary_matching_loss(s, t.to(s.dtype))
+            return loss
+
+
 def train_step(
     m: RecGenModel,
     teacher: nn.Module | None,
@@ -1827,6 +1932,11 @@ def train_step(
     phase: str = "cosine_standard",
     per_group_grad_clip: bool = False,
     use_cce: bool = False,
+    alignment: TapAlignment | None = None,
+    chunk_offset_weights=None,
+    kd_divergence="forward_kl",
+    jsd_beta=0.25,
+    kl_difficulty_weight=False,
 ) -> dict[str, Any]:
     """Run one optimizer step with gradient accumulation, optional offline teacher cache, and on-policy KL."""
     opt.zero_grad(set_to_none=True)
@@ -1844,20 +1954,31 @@ def train_step(
     mtp_acc = torch.zeros((), device=device, dtype=torch.float32)
     gold_loss_acc = torch.zeros((), device=device, dtype=torch.float32)
 
+    tap_layers = alignment.layers if alignment is not None and phase != "p1b" else ()
+
+    def loss_options(x):
+        return dict(chunk_offset_weights=chunk_offset_weights, sequence_length=x.size(1),
+                    kd_divergence=kd_divergence, jsd_beta=jsd_beta,
+                    kl_difficulty_weight=kl_difficulty_weight)
+
     if phase == "p1a":
         for idx in range(n_accum):
             cb = cached_batches[idx] if use_cache and cached_batches is not None else None
             x = cb.input_ids if cb is not None else gold_batches[idx]
             with autocast_ctx(x, amp_dtype), _fp8_context(m):
                 if cb is not None:
-                    boundary = cb.boundary_hiddens
+                    boundary = cb.tap_hiddens if alignment else cb.boundary_hiddens
                     if boundary is None:
                         raise ValueError("Phase 1a requires cached boundary_hiddens")
                 else:
                     assert teacher is not None
-                    _, boundary = teacher_targets(teacher, x, layer)
-                top = m._encode_blocks(x)[-1]
-                loss = compute_boundary_matching_loss(top, boundary.to(top.dtype)) / n_accum
+                    _, boundary = teacher_targets(teacher, x, layer, tap_layers)
+                if alignment:
+                    _, taps = m._encode_blocks(x, return_top_taps=True)
+                    loss = alignment.loss(taps, boundary, cached=use_cache) / n_accum
+                else:
+                    top = m._encode_blocks(x)[-1]
+                    loss = compute_boundary_matching_loss(top, boundary.to(top.dtype)) / n_accum
             (scaler.scale(loss) if scaler is not None and scaler.is_enabled() else loss).backward()
             bnd_acc += loss.detach().float()
         gold_loss_acc = bnd_acc
@@ -1866,8 +1987,12 @@ def train_step(
         for cb in cached_batches:
             x = cb.input_ids
             with autocast_ctx(x, amp_dtype), _fp8_context(m):
-                hidden, top, mtp_loss = student_forward_packed(m, x, frozen_encoder=phase == "p1b")
+                taps = [] if tap_layers else None
+                hidden, top, mtp_loss = student_forward_packed(m, x, frozen_encoder=phase == "p1b",
+                                                               tap_outputs=taps)
                 s = hidden[:, 1:].flatten(0, 1)
+                if cb.topk_ids is None or cb.topk_logprobs is None or cb.log_tail is None:
+                    raise ValueError("Cached KD needs top-K arrays")
                 tk_ids = cb.topk_ids.flatten(0, 1)
                 tk_lp = cb.topk_logprobs.flatten(0, 1)
                 l_tail = cb.log_tail.flatten(0, 1)
@@ -1883,10 +2008,13 @@ def train_step(
                     ce_weight=1.0,
                     kl_weight=1.0,
                     temperature=kd_temp,
+                    **loss_options(x),
                     tile_size=tile_size,
                 )
                 hid = torch.zeros((), device=device, dtype=torch.float32)
-                if phase != "p1b" and cb.boundary_hiddens is not None:
+                if tap_layers:
+                    bnd = alignment.loss(taps, cb.tap_hiddens, cached=True)
+                elif phase != "p1b" and cb.boundary_hiddens is not None:
                     assert cb.boundary_hiddens.shape == top.shape, (
                         f"cached boundary {cb.boundary_hiddens.shape} != top {top.shape}"
                     )
@@ -1912,9 +2040,11 @@ def train_step(
         assert teacher is not None, "Online training requires a teacher module when cached_batches is None."
         for x in gold_batches:
             with autocast_ctx(x, amp_dtype), _fp8_context(m):
-                target, boundary = teacher_targets(teacher, x, layer)
-                hidden, top, mtp_loss = student_forward_packed(m, x, frozen_encoder=phase == "p1b")
-                assert boundary.shape == top.shape, f"boundary {boundary.shape} != top {top.shape}"
+                target, boundary = teacher_targets(teacher, x, layer, tap_layers)
+                taps = [] if tap_layers else None
+                hidden, top, mtp_loss = student_forward_packed(m, x, frozen_encoder=phase == "p1b",
+                                                               tap_outputs=taps)
+
                 s = hidden[:, 1:].flatten(0, 1)
                 th = target[:, :-1].flatten(0, 1)
                 if loss_mode == "topk_bucket_kl":
@@ -1928,6 +2058,7 @@ def train_step(
                         topk_ids=tk_ids,
                         topk_logprobs=tk_lp,
                         log_tail=l_tail,
+                        **loss_options(x),
                         use_cce=use_cce,
                         ce_weight=1.0,
                         kl_weight=1.0,
@@ -1940,6 +2071,7 @@ def train_step(
                         m.lm_head.weight,
                         x[:, 1:].reshape(-1),
                         teacher_hiddens=th,
+                        **loss_options(x),
                         teacher_lm_head_weight=teacher.lm_head.weight,
                         kl_weight=1.0,
                         tile_size=tile_size,
@@ -1947,7 +2079,12 @@ def train_step(
                         compile_t1=compile_t1,
                     )
                 hid = cosine_distance_loss(s, th)
-                bnd = bnd_acc.new_zeros(()) if phase == "p1b" else compute_boundary_matching_loss(top, boundary)
+                if phase == "p1b":
+                    bnd = bnd_acc.new_zeros(())
+                elif tap_layers:
+                    bnd = alignment.loss(taps, boundary, cached=False)
+                else:
+                    bnd = compute_boundary_matching_loss(top, boundary)
                 gold_loss = dense + 0.1 * hid + 0.25 * bnd
                 if mtp_loss is not None and mtp_loss_weight > 0.0:
                     gold_loss = gold_loss + mtp_loss_weight * mtp_loss
@@ -2097,6 +2234,7 @@ def load_eval_datasets(
     return datasets
 
 
+@torch.compiler.disable
 @torch.no_grad()
 def evaluate_windows(
     m: RecGenModel,
@@ -2108,9 +2246,11 @@ def evaluate_windows(
     device: torch.device,
     log_samples: bool = True,
     amp_dtype: torch.dtype = torch.bfloat16,
+    prepend_bos: bool = False,
 ) -> tuple[dict[str, float | None], float]:
-    prev_training = m.training
-    m.eval()
+    switch = m.training and _has_eval_mode_effect(m)
+    if switch:
+        m.eval()
     stats: dict[str, float | None] = {"val_wt2_ppl": None, "val_c4_ppl": None}
     means: list[float] = []
     try:
@@ -2123,6 +2263,8 @@ def evaluate_windows(
                 sums = torch.zeros(4, device=device, dtype=torch.float64)
                 for row in data:
                     x = torch.tensor(np.array(row, copy=True), device=device, dtype=torch.long).unsqueeze(0)
+                    if prepend_bos:
+                        x = prepend_bos_tokens(x, getattr(tok, "bos_token_id", None))
                     h, _, _ = student_forward_packed(m, x)
                     losses = []
                     for i in range(warmup, seq_len, tile_size):
@@ -2144,6 +2286,8 @@ def evaluate_windows(
                     except TypeError:
                         enc = tok(prompt, return_tensors="pt")
                     x = enc.input_ids.to(device) if hasattr(enc, "input_ids") else enc["input_ids"].to(device)
+                    if prepend_bos:
+                        x = torch.cat((x.new_full((len(x), 1), tok.bos_token_id), x), 1)
                     ids, _ = m.generate(
                         x,
                         max_new_tokens=32,
@@ -2154,7 +2298,8 @@ def evaluate_windows(
                     sample = tok.decode(ids[0, x.shape[1] :], skip_special_tokens=True)
                     append_jsonl(output_dir / "samples.jsonl", dict(step=step, prompt=prompt, continuation=sample))
     finally:
-        m.train(prev_training)
+        if switch:
+            m.train(True)
 
     score = (sum(means) / len(means)) if means else math.inf
     return stats, score
@@ -2184,7 +2329,93 @@ def resolve_stage_schedule(
 # ---------------------------------------------------------------------------
 
 
-def run_training(
+class CooldownAverage:
+    """Keep only trainable weights in a running CPU FP32 mean."""
+
+    def __init__(self):
+        self.count = 0
+        self.mean = {}
+
+    @torch.no_grad()
+    def update(self, model):
+        self.count += 1
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                current = p.detach().to(device="cpu", dtype=torch.float32, copy=True)
+                if name in self.mean:
+                    self.mean[name].lerp_(current, 1 / self.count)
+                else:
+                    self.mean[name] = current
+
+    @torch.no_grad()
+    def swap(self, model):
+        for name, p in model.named_parameters():
+            if name in self.mean:
+                current = p.detach().to(device="cpu", copy=True)
+                p.copy_(self.mean[name])
+                self.mean[name] = current
+
+
+def _loss_schedule(a, wsd, step):
+    offsets, beta = a.chunk_offset_weights, a.jsd_beta
+    if wsd is not None:
+        if wsd.phase == "p2b" and a.chunk_offset_weights_final:
+            fraction = (step - wsd.decay + 1) / (a.total_steps - wsd.decay)
+            offsets = tuple(x + fraction * (y - x) for x, y in
+                            zip(offsets or (1.,) * 4, a.chunk_offset_weights_final))
+        if wsd.phase in ("p2a", "p2b"):
+            progress = (step - wsd.p2) / max(1, a.total_steps - 1 - wsd.p2)
+            beta = a.jsd_beta_start + progress * (beta - a.jsd_beta_start)
+        else:
+            return offsets, "forward_kl", beta
+    return offsets, a.kd_divergence, beta
+
+
+class _TrainingResources:
+    def __init__(self, cache, device, eval_only_gc):
+        self.cache, self.device = cache, device
+        self.prefetch = None
+        self.eval_only_gc = device.type == "cuda" if eval_only_gc is None else eval_only_gc
+
+    def batches(self, count, need_topk):
+        if self.prefetch is None or self.prefetch.need_topk != need_topk:
+            if self.prefetch is not None:
+                self.prefetch.close()
+            self.prefetch = AsyncTeacherCachePrefetcher(self.cache, self.device, need_topk)
+        return [next(self.prefetch) for _ in range(count)]
+
+    def collect(self):
+        if self.eval_only_gc:
+            gc.collect()
+
+    def __enter__(self):
+        self.restore_gc = self.eval_only_gc and gc.isenabled()
+        if self.restore_gc:
+            gc.disable()
+        return self
+
+    def __exit__(self, *_):
+        try:
+            if self.prefetch is not None:
+                self.prefetch.close()
+        finally:
+            if self.restore_gc:
+                gc.enable()
+
+
+def run_training(m, teacher, boundary_layer, stream, prompt_stream, tok, datasets, a, device, cache_iter=None):
+    if cache_iter is not None:
+        meta = cache_iter.meta
+        if bool(meta.get("prepend_bos", False)) != a.prepend_bos or (
+            a.prepend_bos and meta.get("bos_token_id") != getattr(tok, "bos_token_id", None)
+        ):
+            raise ValueError("Cache BOS settings must match --prepend-bos and tokenizer")
+    with _TrainingResources(cache_iter, device, a.eval_only_gc) as resources:
+        return _run_training(m, teacher, boundary_layer, stream, prompt_stream, tok, datasets,
+                             a, device, cache_iter, resources)
+
+
+def _run_training(
     m: RecGenModel,
     teacher: nn.Module | None,
     boundary_layer: int,
@@ -2194,12 +2425,18 @@ def run_training(
     datasets: dict[str, np.ndarray],
     a: argparse.Namespace,
     device: torch.device,
-    cache_iter: CachedTeacherBatchIterator | None = None,
+    cache_iter: CachedTeacherBatchIterator | None,
+    resources: _TrainingResources,
 ) -> dict[str, Any]:
     start = time.monotonic()
     a.output_dir.mkdir(parents=True, exist_ok=True)
     opt, backbone_params = build_optimizer(m, a)
     wsd = WSDCurriculum(a) if getattr(a, "curriculum_mode", None) == "wsd_12_48_40" else None
+    alignment = (TapAlignment(m, a.tap_loss_weights, boundary_layer, a.tap_jl_dim, a.tap_jl_seed, cache_iter)
+                 if a.tap_loss_weights else None)
+    swa = CooldownAverage()
+    swa_selected = False
+    snapshots = min(a.p2b_swa_snapshots, a.total_steps - wsd.decay) if wsd else 0
     shared_head = verify_shared_head(m, teacher, a.shared_head) if teacher is not None else False
     amp_dtype = resolve_amp_dtype(device, getattr(a, "amp_dtype", "auto"))
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
@@ -2229,7 +2466,7 @@ def run_training(
 
     def save_best_and_summary(step_idx: int, score: float, force_save: bool = False) -> None:
         nonlocal best_score
-        if score < best_score or (force_save and not (a.output_dir / "best_nonembed_bf16.pt").exists()):
+        if score < best_score or (swa_selected and score == best_score) or (force_save and not (a.output_dir / "best_nonembed_bf16.pt").exists()):
             best_score = min(best_score, score)
             export_cfg.save_json(a.output_dir / "recgen_config.json")
             atomic_save(export_merged_bf16_state_dict(m, strip_embeddings=True), a.output_dir / "best_nonembed_bf16.pt")
@@ -2270,7 +2507,10 @@ def run_training(
                 )
 
         if wsd:
+            prev_phase = wsd.phase
             lrs = wsd.apply(m, opt, step)
+            if prev_phase and prev_phase != wsd.phase:
+                resources.collect()
             backbone_frozen = step < wsd.p2
             lrs.update(bridges=max(lrs["bridges_enc"], lrs["bridges_dec"]),
                        decoder=lrs["decoder_iface"], lora=lrs.get("lora_enc", 0.0))
@@ -2278,15 +2518,15 @@ def run_training(
             lrs, backbone_frozen = apply_lr_and_unfreeze_schedule(opt, step, a.total_steps, a, backbone_params)
 
         if cache_iter is not None:
-            cached_batches: list[CachedTeacherBatch] | None = [
-                next(cache_iter).to(device) for _ in range(active_accum)
-            ]
+            cached_batches = resources.batches(active_accum, need_topk=not wsd or wsd.phase != "p1a")
             gold_batches: list[torch.Tensor] = []
             step_tokens = sum(int(cb.input_ids.numel()) for cb in cached_batches)
         else:
             assert stream is not None
             cached_batches = None
             gold_batches = [stream.batch(active_bsz, device) for _ in range(active_accum)]
+            if a.prepend_bos:
+                gold_batches = [prepend_bos_tokens(x, getattr(tok, "bos_token_id", None)) for x in gold_batches]
             step_tokens = sum(int(b.numel()) for b in gold_batches)
 
         # On-policy loop-killer rollout
@@ -2310,6 +2550,8 @@ def run_training(
             p_len = min(a.onpolicy_prompt_len, roll_rows.shape[1])
             p_len = max(4, (p_len // 4) * 4)
             prompts = roll_rows[:, :p_len]
+            if a.prepend_bos and cache_iter is None:
+                prompts = prepend_bos_tokens(prompts, tok.bos_token_id)
             roll_temp = 0.0 if (onpolicy_call_idx % 2 == 0) else 1.0
             onpolicy_call_idx += 1
             with autocast_ctx(prompts, amp_dtype):
@@ -2323,6 +2565,7 @@ def run_training(
             onpolicy_batch = (roll_seq, cont_mask, p_len)
             onpolicy_w = min(0.5, a.onpolicy_frac * a.onpolicy_every)
 
+        offsets, divergence, beta = _loss_schedule(a, wsd, step)
         metrics = train_step(
             m,
             teacher,
@@ -2343,14 +2586,20 @@ def run_training(
             topk_kl=int(getattr(a, "topk_kl", 64)),
             cached_batches=cached_batches,
             use_cce=getattr(a, "use_cce", False),
+            alignment=alignment, chunk_offset_weights=offsets,
+            kd_divergence=divergence, jsd_beta=beta, kl_difficulty_weight=a.kl_difficulty_weight,
             phase=wsd.phase if wsd else "cosine_standard",
             per_group_grad_clip=getattr(a, "per_group_grad_clip", False),
         )
         if wsd:
             wsd.observe(step + 1, metrics)
+            if wsd.phase == "p2b" and snapshots and not metrics["skipped"]:
+                idx, length = step - wsd.decay, a.total_steps - wsd.decay
+                if (idx + 1) * snapshots // length > idx * snapshots // length:
+                    swa.update(m)
             metrics.update(phase=wsd.phase, group_lrs={g["name"]: float(g["lr"]) for g in opt.param_groups})
         if device.type == "cuda":
-            torch.cuda.synchronize()
+            torch.cuda.current_stream(device).synchronize()
         duration = max(1e-6, time.monotonic() - tick)
 
         step += 1
@@ -2362,6 +2611,7 @@ def run_training(
             or time.monotonic() >= deadline
         )
         if should_eval:
+            resources.collect()
             opt.zero_grad(set_to_none=True)
             measured, score = evaluate_windows(
                 m,
@@ -2372,7 +2622,7 @@ def run_training(
                 step=step,
                 device=device,
                 log_samples=a.log_samples,
-                amp_dtype=amp_dtype,
+                amp_dtype=amp_dtype, prepend_bos=a.prepend_bos,
             )
             val_stats.update(measured)
             last_eval_step = step
@@ -2403,6 +2653,7 @@ def run_training(
 
     # Final eval if needed
     if last_eval_step != step:
+        resources.collect()
         opt.zero_grad(set_to_none=True)
         measured, score = evaluate_windows(
             m,
@@ -2412,15 +2663,30 @@ def run_training(
             tile_size=a.loss_tile_size,
             step=step,
             device=device,
-            log_samples=a.log_samples,
+            log_samples=a.log_samples, amp_dtype=amp_dtype, prepend_bos=a.prepend_bos,
         )
         val_stats.update(measured)
         save_best_and_summary(step, score, force_save=True)
     elif not (a.output_dir / "best_nonembed_bf16.pt").exists():
         save_best_and_summary(step, best_score, force_save=True)
 
-    # Final exports
     del opt
+    if swa.count and datasets:
+        resources.collect()
+        swa.swap(m)
+        try:
+            averaged, score = evaluate_windows(m, tok, datasets, a.output_dir, a.loss_tile_size, step,
+                                               device, False, amp_dtype, a.prepend_bos)
+            if math.isfinite(score) and score <= best_score:
+                swa_selected = True
+                val_stats.update(averaged)
+                save_best_and_summary(step, score)
+        finally:
+            if not swa_selected:
+                swa.swap(m)
+    swa.mean.clear()
+
+    # Final exports
     m.zero_grad(set_to_none=True)
     export_cfg.save_json(a.output_dir / "recgen_config.json")
     atomic_save(export_merged_bf16_state_dict(m, strip_embeddings=True), a.output_dir / "final_nonembed_bf16.pt")
@@ -2432,6 +2698,10 @@ def run_training(
         step=step,
         total_steps=a.total_steps,
         tokens_seen=tokens_seen,
+        prepend_bos=a.prepend_bos,
+        bos_token_id=getattr(tok, "bos_token_id", None) if a.prepend_bos else None,
+        p2b_swa_snapshots=swa.count,
+        p2b_swa_selected=swa_selected,
         best_mean_nll=best_score if math.isfinite(best_score) else None,
         val_wt2_ppl=val_stats.get("val_wt2_ppl"),
         val_c4_ppl=val_stats.get("val_c4_ppl"),
@@ -2456,6 +2726,7 @@ def run_training(
 
 class _ToyTokenizer:
     def __init__(self, vocab_size: int = 97, eos_token_id: int = 2) -> None:
+        self.bos_token_id = 1
         self.vocab_size = vocab_size
         self.eos_token_id = eos_token_id
 
@@ -2538,6 +2809,8 @@ def run_dry_run_toy(a: argparse.Namespace) -> dict[str, Any]:
     model, boundary_layer = convert_student(teacher, toy_a)
     if toy_a.init_from_ckpt is None or toy_a.recalibrate:
         cal_x = stream.batch(4, device)
+        if toy_a.prepend_bos:
+            cal_x = prepend_bos_tokens(cal_x, tok.bos_token_id)
         calibrate_student(model, teacher, cal_x, boundary_layer)
 
     summary = run_training(model, teacher, boundary_layer, stream, prompt_stream, tok, datasets, toy_a, device)
@@ -2579,6 +2852,7 @@ def main(argv: list[str] | None = None) -> None:
             shuffle=True,
             seed=a.seed,
             verify_digests=False,
+            need_topk=a.curriculum_mode != "wsd_12_48_40",
         )
         corpus_path = Path(a.teacher_cache_dir) / "input_ids.int32"
         row_len = cache_iter.seq_len
@@ -2645,12 +2919,14 @@ def main(argv: list[str] | None = None) -> None:
     model, boundary_layer = convert_student(teacher, a)
     if a.init_from_ckpt is None or a.recalibrate:
         if cache_iter is not None:
-            cal_x = next(cache_iter).input_ids[: min(8, cache_iter.batch_size)].to(device)
+            cal_x = cache_iter.next_batch(need_topk=False).input_ids[: min(8, cache_iter.batch_size)].to(device)
             cache_iter.cursor = 0
         else:
             assert stream is not None
             cal_bsz = min(8, len(stream.data))
             cal_x = stream.batch(cal_bsz, device)
+            if a.prepend_bos:
+                cal_x = prepend_bos_tokens(cal_x, getattr(tok, "bos_token_id", None))
         calibrate_student(model, teacher, cal_x, boundary_layer, amp_dtype=teacher_dtype)
     if cache_iter is not None and a.onpolicy_frac == 0.0 and not getattr(a, "alias_frozen_weights", False):
         # Offline cache with no online rollouts: free the full teacher model from VRAM!
@@ -2659,11 +2935,11 @@ def main(argv: list[str] | None = None) -> None:
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
+    if a.fp8_teacher and teacher is not None:
+        count = freeze_fp8_linears(teacher)
+        print(f"[fp8] enabled static FP8 on {count} teacher linears", flush=True)
     if getattr(a, "fp8_training", False):
         n_fp8 = apply_fp8_training_to_backbones(model, device, a.fp8_recipe)
-        if a.fp8_teacher and teacher is not None:
-            count = apply_fp8_training_to_backbones(teacher, device, a.fp8_recipe)
-            print(f"[fp8] enabled {a.fp8_recipe} on {count} teacher linears", flush=True)
         print(f"[fp8] enabled {a.fp8_recipe} Float8 linear training on {n_fp8} backbone linears", flush=True)
     if getattr(a, "compile_backbones", False) and device.type == "cuda":
         n_comp = compile_transformer_backbones(model, teacher) if teacher is not None else compile_transformer_backbones(model, nn.Module())

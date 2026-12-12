@@ -634,6 +634,86 @@ class _TiledLinearDenseCEKDFn(torch.autograd.Function):
         return grad_h, grad_w, None, None, None, None, None, None, None, None, None, None
 
 
+class _IndexedLogits(torch.autograd.Function):
+    """Bound temporary storage to a chunk of gathered weights, even during backward."""
+
+    @staticmethod
+    def forward(ctx, h, w, ids):
+        ctx.save_for_backward(h, w, ids)
+        ctx.rows = max(1, (4 << 20) // (ids.size(1) * w.size(1)))
+        out = h.new_empty(ids.shape, dtype=torch.float32)
+        for start in range(0, len(h), ctx.rows):
+            sl = slice(start, start + ctx.rows)
+            out[sl] = (w[ids[sl]].float() * h[sl, None].float()).sum(-1)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        h, w, ids = ctx.saved_tensors
+        dh = torch.empty_like(h) if ctx.needs_input_grad[0] else None
+        dw = torch.zeros_like(w, dtype=torch.float32) if ctx.needs_input_grad[1] else None
+        for start in range(0, len(h), ctx.rows):
+            sl = slice(start, start + ctx.rows)
+            g = grad[sl, :, None]
+            if dh is not None:
+                dh[sl] = (g * w[ids[sl]].float()).sum(1)
+            if dw is not None:
+                delta = g * h[sl, None].float()
+                dw.index_add_(0, ids[sl].flatten(), delta.flatten(0, 1))
+        return dh, None if dw is None else dw.to(w.dtype), None
+
+
+def _cce_bucket_kd(h, w, targets, ids, lp, tail, ce_weight, kl_weight, tile_size, linear_ce):
+    """Use CCE's differentiable LSE for the dense term and indexed dots for the rest."""
+    ids = ids.long()
+    x = h.to(w.dtype)
+    from inspect import signature
+    options = dict(reduction="none", filter_eps=None, impl="cce")
+    if "return_lse" in signature(linear_ce).parameters:
+        ce, lse = linear_ce(x, w, targets.long(), return_lse=True, **options)
+    else:
+        # Older CCE releases expose only CE = LSE - z_target.
+        ce = linear_ce(x, w, targets.long(), **options)
+        lse = ce + _IndexedLogits.apply(x, w, targets.long()[:, None]).squeeze(1)
+    top = _IndexedLogits.apply(x, w, ids)
+    with torch.no_grad():
+        log_q = top - lse.float()[:, None]
+        mass = torch.logsumexp(log_q, -1)
+        rare = mass > -1e-3
+        log_tail = _log1mexp_neg(mass.masked_fill(rare, -1.0))
+        tail = tail.float().masked_fill(~torch.isfinite(tail), -torch.inf)
+        teacher = torch.cat((lp.float(), tail[:, None]), -1)
+        norm = torch.logsumexp(teacher, -1, keepdim=True)
+        if not torch.isfinite(norm).all():
+            raise ValueError("Teacher distribution contains a row with zero total probability mass.")
+        log_p = teacher - norm
+        p = log_p.exp()
+        diff = log_p - torch.cat((log_q, log_tail[:, None]), -1)
+        kl = torch.where(p > 0, p * diff, 0).sum(-1)
+        ratio = p[:, -1] * (-log_tail).exp()
+        alpha = (1 - ratio).masked_fill(rare, 0)
+        correction = (ratio[:, None] * log_q.exp() - p[:, :-1]).masked_fill(rare[:, None], 0)
+        kl.masked_fill_(rare, 0)
+
+    # Supply dKL/dLSE = alpha and dKL/dz_top = (1-alpha)q_top - p_top.
+    # Subtract before scaling to preserve the forward value even for large ratios.
+    kd = kl + alpha * (lse - lse.detach()) + (correction * (top - top.detach())).sum(-1)
+    ce = ce.masked_fill(rare, 0) if ce_weight > 0 else torch.zeros_like(ce)
+    loss = (ce_weight * ce + kl_weight * kd).mean()
+    ce_mean, kl_mean = ce.detach().mean(), kl.mean()
+    if rare.any():
+        idx = rare.nonzero().flatten()
+        exact, exact_ce, exact_kl = _TiledLinearCEBucketKDFn.apply(
+            h[idx], w, targets[idx], ids[idx], lp[idx], tail[idx],
+            ce_weight, kl_weight, 1.0, tile_size,
+        )
+        fraction = len(idx) / len(h)
+        loss = loss + fraction * exact
+        ce_mean = ce_mean + fraction * exact_ce
+        kl_mean = kl_mean + fraction * exact_kl
+    return loss, ce_mean, kl_mean
+
+
 def tiled_linear_ce_bucket_kd(
     hiddens: torch.Tensor,
     lm_head_weight: torch.Tensor,
@@ -645,6 +725,7 @@ def tiled_linear_ce_bucket_kd(
     kl_weight: float = 0.5,
     temperature: float = 1.0,
     tile_size: int = 32,
+    use_cce: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute exact CE + top-K/tail bucket KD via tiled lm_head projection.
 
@@ -664,6 +745,19 @@ def tiled_linear_ce_bucket_kd(
         raise ValueError(f"tile_size must be >= 1, got {tile_size}")
     if hiddens.shape[0] == 0:
         return _empty_loss_result(hiddens, lm_head_weight)
+    if (use_cce and hiddens.is_cuda and temperature == 1 and kl_weight > 0
+            and lm_head_weight.dtype in (torch.float16, torch.bfloat16)
+            and topk_ids is not None and 0 < topk_ids.size(1) < len(lm_head_weight)
+            and topk_logprobs is not None and log_tail is not None):
+        try:
+            from cut_cross_entropy import linear_cross_entropy
+        except ImportError:
+            pass
+        else:
+            return _cce_bucket_kd(
+                hiddens, lm_head_weight, targets, topk_ids, topk_logprobs, log_tail,
+                ce_weight, kl_weight, tile_size, linear_cross_entropy,
+            )
     return _TiledLinearCEBucketKDFn.apply(
         hiddens,
         lm_head_weight,

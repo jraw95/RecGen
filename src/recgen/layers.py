@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from importlib import import_module
 from functools import lru_cache
 from typing import Literal
 
@@ -16,6 +17,43 @@ from recgen.config import LoRAConfig, TransformerBlockConfig
 from recgen.sparse_attn import QuantizedSparseLayerKVCache, quest_topk_sparse_attention
 
 
+_FUSED_KERNELS = False
+
+
+@lru_cache(None)
+def _liger_op(name: str):
+    symbol = {"rms_norm": "LigerRMSNormFunction", "swiglu": "LigerSiLUMulFunction",
+              "rope": "LigerRopeFunction"}[name]
+    try:
+        return getattr(import_module(f"liger_kernel.ops.{name}"), symbol)
+    except (ImportError, AttributeError, OSError):
+        return None
+
+
+def set_fused_kernels(enabled: bool) -> None:
+    """Process-wide opt-in. CPU forwards never import Triton."""
+    global _FUSED_KERNELS
+    _FUSED_KERNELS = enabled
+
+
+def get_fused_kernel_status() -> dict[str, bool]:
+    return {"enabled": _FUSED_KERNELS, **{
+        name: torch.cuda.is_available() and _liger_op(name) is not None
+        for name in ("rms_norm", "swiglu", "rope")
+    }}
+
+
+def _packed_linear(x, *layers):
+    # Concatenation stays in the graph so each original leaf receives its gradient.
+    if any(type(layer) is not nn.Linear for layer in layers):
+        return None
+    biases = [layer.bias for layer in layers]
+    if any(b is None for b in biases) and not all(b is None for b in biases):
+        return None
+    bias = None if biases[0] is None else torch.cat(biases)
+    return F.linear(x, torch.cat([layer.weight for layer in layers]), bias)
+
+
 class RMSNorm(nn.Module):
     """Root Mean Square Layer Normalization (LLaMA / Qwen2 / Qwen3 style)."""
 
@@ -25,6 +63,8 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _FUSED_KERNELS and x.is_cuda and (op := _liger_op("rms_norm")):
+            return op.apply(x, self.weight, self.eps, 0.0, "gemma", False)
         orig_dtype = x.dtype
         x_f32 = x.float()
         inv_rms = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
@@ -132,6 +172,8 @@ def apply_rotary_pos_emb(
     rotary_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if rotary_dim == q.shape[-1]:
+        if _FUSED_KERNELS and q.is_cuda and (op := _liger_op("rope")):
+            return op.apply(q, k, cos.squeeze(1), sin.squeeze(1))
         return (q * cos) + (_rotate_half(q) * sin), (k * cos) + (_rotate_half(k) * sin)
     q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
     k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
@@ -335,6 +377,7 @@ class CausalSelfAttention(nn.Module):
 
         self.q_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps) if cfg.qk_norm else None
         self.k_norm = RMSNorm(self.head_dim, eps=cfg.rms_norm_eps) if cfg.qk_norm else None
+        self.enable_packed_projections = False
         self._qkv_packed: nn.Linear | None = None
         self._qkv_dims = (
             self.num_heads * self.head_dim,
@@ -391,8 +434,13 @@ class CausalSelfAttention(nn.Module):
         bsz, seq_len, _ = x.shape
         past_len = layer_cache.seq_len if (use_cache and layer_cache is not None) else 0
 
+        packed = None
         if self._qkv_packed is not None:
-            q_flat, k_flat, v_flat = self._qkv_packed(x).split(self._qkv_dims, dim=-1)
+            packed = self._qkv_packed(x)
+        elif self.enable_packed_projections:
+            packed = _packed_linear(x, self.q_proj, self.k_proj, self.v_proj)
+        if packed is not None:
+            q_flat, k_flat, v_flat = packed.split(self._qkv_dims, dim=-1)
             q = q_flat.view(bsz, seq_len, self.num_heads, self.head_dim)
             k = k_flat.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
             v = v_flat.view(bsz, seq_len, self.num_kv_heads, self.head_dim)
@@ -476,6 +524,7 @@ class SwiGLUMLP(nn.Module):
         self.gate_proj: nn.Module = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=cfg.mlp_bias)
         self.up_proj: nn.Module = nn.Linear(cfg.hidden_size, cfg.intermediate_size, bias=cfg.mlp_bias)
         self.down_proj: nn.Module = nn.Linear(cfg.intermediate_size, cfg.hidden_size, bias=cfg.mlp_bias)
+        self.enable_packed_projections = False
         self._gate_up_packed: nn.Linear | None = None
 
     @torch.no_grad()
@@ -501,10 +550,15 @@ class SwiGLUMLP(nn.Module):
         return True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        packed = None
         if self._gate_up_packed is not None:
-            g, u = self._gate_up_packed(x).chunk(2, dim=-1)
-            return self.down_proj(F.silu(g) * u)
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+            packed = self._gate_up_packed(x)
+        elif self.enable_packed_projections:
+            packed = _packed_linear(x, self.gate_proj, self.up_proj)
+        g, u = packed.chunk(2, dim=-1) if packed is not None else (self.gate_proj(x), self.up_proj(x))
+        if _FUSED_KERNELS and x.is_cuda and (op := _liger_op("swiglu")):
+            return self.down_proj(op.apply(g, u))
+        return self.down_proj(F.silu(g) * u)
 
 
 _UNSET_WINDOW: int = -1

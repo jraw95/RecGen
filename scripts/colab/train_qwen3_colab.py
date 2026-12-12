@@ -244,8 +244,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--compile-t1", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compile-backbones", action=argparse.BooleanOptionalAction, default=False,
                    help="In-place block-level torch.compile on teacher and student Transformer blocks (preserves state_dict keys).")
+    p.add_argument("--fused-kernels", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--pack-projections", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--use-cce", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--bf16-sr", action=argparse.BooleanOptionalAction, default=False,
+                   help="Use BF16 masters with torchao stochastic rounding (requires adamw8bit).")
+    p.add_argument("--fp8-recipe", choices=["tensorwise", "rowwise", "te"], default="tensorwise")
+    p.add_argument("--fp8-teacher", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--fp8-training", action=argparse.BooleanOptionalAction, default=False,
-                   help="Opt-in torchao FP8 linear training on F^(1)/G^(1) backbone layers only (SM89+/SM90+; keeps bridges/embeds/head in BF16/FP32).")
+                   help="Opt-in FP8 linear training on F^(1)/G^(1) backbone layers only (SM89+/SM90+; keeps bridges/embeds/head in BF16/FP32).")
     p.add_argument("--shared-head", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--amp-dtype", choices=["auto", "bf16", "fp16"], default="auto",
                    help="CUDA autocast dtype: 'auto' picks bf16 on SM80+/ROCm and fp16+GradScaler on Turing T4.")
@@ -1082,6 +1089,7 @@ def alias_frozen_teacher_weights(
 
 def convert_student(teacher: nn.Module, a: argparse.Namespace) -> tuple[RecGenModel, int]:
     spec, boundary_layer = build_conversion_spec(teacher, a)
+    RecGenModel.set_fused_kernels(getattr(a, "fused_kernels", False))
     m, _ = convert_from_hf_causal_lm(teacher, spec)
     for mod in (m.enc_embed, m.dec_embed, m.lm_head):
         assert not mod.weight.requires_grad
@@ -1101,6 +1109,7 @@ def convert_student(teacher: nn.Module, a: argparse.Namespace) -> tuple[RecGenMo
             for name, mod in list(block.named_modules()):
                 if isinstance(mod, nn.Linear):
                     block.set_submodule(name, LoRALinear(mod, a.p1b_mid_lora_rank, a.p1b_mid_lora_alpha))
+    m.enable_packed_projections(getattr(a, "pack_projections", False))
     ckpt_mode = getattr(a, "grad_ckpt_mode", "auto")
     if ckpt_mode == "auto":
         ckpt_mode = "full" if a.grad_ckpt else "off"
@@ -1120,7 +1129,7 @@ def fp8_backbone_module_filter(mod: nn.Module, fqn: str) -> bool:
     Strictly protects embeddings, lm_head, chunkers, converters, token adapters, MTP drafter,
     norms, and LoRA adapters in BF16/FP32 for lossless stability.
     """
-    if not isinstance(mod, nn.Linear):
+    if type(mod) is not nn.Linear or fqn.endswith(".base"):
         return False
     if (mod.in_features % 16) != 0 or (mod.out_features % 16) != 0:
         return False
@@ -1137,11 +1146,44 @@ def fp8_backbone_module_filter(mod: nn.Module, fqn: str) -> bool:
     if any(tok in fqn for tok in protected_tokens):
         return False
     allowed_prefixes = ("encoders.", "decoders.", "early_token_decoder.", "model.layers.", "layers.")
-    return fqn.startswith(allowed_prefixes) or ".layers." in fqn
+    return fqn.startswith(allowed_prefixes)
 
 
-def apply_fp8_training_to_backbones(m: nn.Module, device: torch.device) -> int:
-    """Apply opt-in torchao Float8 linear training to F^(1)/G^(1) backbone blocks on SM89+/SM90+."""
+def _strip_te_metadata(module, state, prefix, metadata):
+    state.pop(prefix + "_extra_state", None)
+
+
+def _restore_te_metadata(module, state, prefix, metadata, strict, missing, unexpected, errors):
+    # Plain Tier 1 checkpoints contain no runtime scaling history.
+    state.setdefault(prefix + "_extra_state", None)
+
+
+def _convert_te(m, te):
+    eligible = [(name, layer) for name, layer in m.named_modules()
+                if fp8_backbone_module_filter(layer, name)]
+    for name, layer in eligible:
+        new = te.Linear(layer.in_features, layer.out_features, bias=layer.bias is not None,
+                        params_dtype=layer.weight.dtype, device=layer.weight.device)
+        new.weight = layer.weight
+        if layer.bias is not None:
+            new.bias = layer.bias
+        new.train(layer.training)
+        new.register_state_dict_post_hook(_strip_te_metadata)
+        new.register_load_state_dict_pre_hook(_restore_te_metadata)
+        m.set_submodule(name, new)
+    return len(eligible)
+
+
+def _fp8_context(model):
+    recipe = getattr(model, "_te_recipe", None)
+    if recipe is None:
+        return nullcontext()
+    import transformer_engine.pytorch as te
+    return te.fp8_autocast(enabled=True, fp8_recipe=recipe)
+
+
+def apply_fp8_training_to_backbones(m: nn.Module, device: torch.device, recipe: str = "tensorwise") -> int:
+    """Apply opt-in Float8 linear training to F^(1)/G^(1) backbone blocks on SM89+/SM90+."""
     if device.type != "cuda":
         raise RuntimeError("--fp8-training requires a CUDA GPU with SM89+ (Ada/Hopper/Blackwell).")
     if getattr(torch.version, "hip", None) is None:
@@ -1150,6 +1192,17 @@ def apply_fp8_training_to_backbones(m: nn.Module, device: torch.device) -> int:
             raise RuntimeError(
                 f"--fp8-training requires CUDA SM89+ (Ada/Hopper/Blackwell); detected SM{major}{minor}."
             )
+    if recipe == "te":
+        try:
+            import transformer_engine.pytorch as te
+            from transformer_engine.common.recipe import DelayedScaling
+        except ImportError as exc:
+            raise ImportError("--fp8-recipe te requires NVIDIA Transformer Engine") from exc
+        from transformer_engine.common import recipe as te_recipe
+        # MXFP8 requires Blackwell. Hopper uses delayed scaling.
+        mx = getattr(te_recipe, "MXFP8BlockScaling", None)
+        m._te_recipe = mx() if mx and torch.cuda.get_device_capability(device)[0] >= 10 else DelayedScaling()
+        return _convert_te(m, te)
     try:
         from torchao.float8 import Float8LinearConfig, convert_to_float8_training  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -1157,7 +1210,7 @@ def apply_fp8_training_to_backbones(m: nn.Module, device: torch.device) -> int:
             "--fp8-training requires torchao (`pip install torchao`)."
         ) from exc
     eligible = sum(1 for name, mod in m.named_modules() if fp8_backbone_module_filter(mod, name))
-    cfg = Float8LinearConfig.from_recipe_name("rowwise") if hasattr(Float8LinearConfig, "from_recipe_name") else Float8LinearConfig()
+    cfg = Float8LinearConfig.from_recipe_name("rowwise") if recipe == "rowwise" else Float8LinearConfig()
     convert_to_float8_training(m, config=cfg, module_filter_fn=fp8_backbone_module_filter)
     return eligible
 
@@ -1305,7 +1358,16 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
         )
 
     opt_name = getattr(a, "optimizer", "adamw")
-    if opt_name == "adamw8bit":
+    if getattr(a, "bf16_sr", False):
+        if opt_name != "adamw8bit" or not m.lm_head.weight.is_cuda:
+            raise ValueError("--bf16-sr requires CUDA and --optimizer adamw8bit")
+        from torchao.optim import AdamW8bit
+        for group in param_groups:
+            for param in group["params"]:
+                if param.ndim >= 2:
+                    param.data = param.data.bfloat16()
+        opt = AdamW8bit(param_groups, betas=(0.9, 0.95), eps=1e-8, bf16_stochastic_round=True)
+    elif opt_name == "adamw8bit":
         try:
             import bitsandbytes as bnb  # type: ignore[import-not-found]
         except ImportError as exc:
@@ -1320,19 +1382,24 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
 ENCODER_GROUPS = frozenset({"bridges_enc", "lora_enc", "encoder"})
 
 
-def transition_p1b_to_p2(m: RecGenModel, opt: torch.optim.Optimizer, a: argparse.Namespace) -> None:
+def _merge_mid_adapters(m: RecGenModel, opt: torch.optim.Optimizer, a: argparse.Namespace) -> None:
     """Retire temporary adapters, keeping the seam optimizer and encoder variance warm."""
     opt.zero_grad(set_to_none=True)
     for group in list(opt.param_groups):
         if group["name"] == "lora_dec_mid":
             for param in group["params"]:
+                param.grad = None
                 opt.state.pop(param, None)
         elif group["name"] in ENCODER_GROUPS:
             for param in group["params"]:
                 param.requires_grad_(True)
                 state = opt.state.get(param, {})
                 if "exp_avg" in state:
-                    state["exp_avg"].zero_()
+                    if getattr(a, "bf16_sr", False):
+                        # torchao quantized buffers implement copy_ but not zero_.
+                        state["exp_avg"].copy_(torch.zeros_like(param))
+                    else:
+                        state["exp_avg"].zero_()
                 elif "state1" in state:  # bitsandbytes AdamW8bit
                     state["state1"].zero_()
                     for key in ("absmax1", "max1", "new_max1"):
@@ -1346,11 +1413,15 @@ def transition_p1b_to_p2(m: RecGenModel, opt: torch.optim.Optimizer, a: argparse
             if isinstance(mod, LoRALinear):
                 block.set_submodule(name, mod.merge_to_linear())
         block.float().requires_grad_(True)
+        if getattr(a, "bf16_sr", False):
+            for param in block.parameters():
+                if param.ndim >= 2:
+                    param.data = param.data.bfloat16()
     if a.fp8_training and len(interior):
         # Restrict torchao conversion to the new projections. Keep existing FP8 modules intact.
         scope = nn.Module()
         scope.layers = interior
-        count = apply_fp8_training_to_backbones(scope, m.lm_head.weight.device)
+        count = apply_fp8_training_to_backbones(scope, m.lm_head.weight.device, a.fp8_recipe)
         print(f"[fp8] enabled training on {count} merged decoder projections", flush=True)
 
     peak = a.lr_decoder * a.p2_merged_lr_scale
@@ -1359,6 +1430,21 @@ def transition_p1b_to_p2(m: RecGenModel, opt: torch.optim.Optimizer, a: argparse
         grouped[a.weight_decay if param.ndim >= 2 else 0.0].append(param)
     for wd, params in grouped.items():
         opt.add_param_group(dict(name="decoder_mid", params=params, peak=peak, lr=peak, weight_decay=wd))
+
+
+def transition_p1b_to_p2(m: RecGenModel, opt: torch.optim.Optimizer, a: argparse.Namespace) -> None:
+    _merge_mid_adapters(m, opt, a)
+    # Drop loop locals holding old modules/parameter groups before reclaiming memory.
+    gc.collect()
+    if m.lm_head.weight.is_cuda:
+        torch.cuda.empty_cache()
+
+
+def _set_group_lr(group, lr):
+    if isinstance(group["lr"], torch.Tensor):
+        group["lr"].fill_(lr)
+    else:
+        group["lr"] = lr
 
 
 class WSDCurriculum:
@@ -1430,7 +1516,8 @@ class WSDCurriculum:
             else:
                 ramp = 0.03 if name == "decoder_iface" else a.warmup_frac
                 factor = min(1.0, (step - self.p1b + 1) / max(1, round(n * ramp)))
-            lrs[name] = group["lr"] = group["peak"] * factor
+            lrs[name] = group["peak"] * factor
+            _set_group_lr(group, lrs[name])
         self.phase = phase
         return lrs
 
@@ -1492,7 +1579,7 @@ def apply_lr_and_unfreeze_schedule(
         gname = group["name"]
         factor = bridge_factor if gname == "bridges" else backbone_factor
         lr = group["peak"] * factor
-        group["lr"] = lr
+        _set_group_lr(group, lr)
         lrs[gname] = lr
 
     return lrs, backbone_frozen
@@ -1739,6 +1826,7 @@ def train_step(
     cached_batches: list[CachedTeacherBatch] | None = None,
     phase: str = "cosine_standard",
     per_group_grad_clip: bool = False,
+    use_cce: bool = False,
 ) -> dict[str, Any]:
     """Run one optimizer step with gradient accumulation, optional offline teacher cache, and on-policy KL."""
     opt.zero_grad(set_to_none=True)
@@ -1760,7 +1848,7 @@ def train_step(
         for idx in range(n_accum):
             cb = cached_batches[idx] if use_cache and cached_batches is not None else None
             x = cb.input_ids if cb is not None else gold_batches[idx]
-            with autocast_ctx(x, amp_dtype):
+            with autocast_ctx(x, amp_dtype), _fp8_context(m):
                 if cb is not None:
                     boundary = cb.boundary_hiddens
                     if boundary is None:
@@ -1777,7 +1865,7 @@ def train_step(
         assert cached_batches is not None
         for cb in cached_batches:
             x = cb.input_ids
-            with autocast_ctx(x, amp_dtype):
+            with autocast_ctx(x, amp_dtype), _fp8_context(m):
                 hidden, top, mtp_loss = student_forward_packed(m, x, frozen_encoder=phase == "p1b")
                 s = hidden[:, 1:].flatten(0, 1)
                 tk_ids = cb.topk_ids.flatten(0, 1)
@@ -1791,6 +1879,7 @@ def train_step(
                     topk_ids=tk_ids,
                     topk_logprobs=tk_lp,
                     log_tail=l_tail,
+                    use_cce=use_cce,
                     ce_weight=1.0,
                     kl_weight=1.0,
                     temperature=kd_temp,
@@ -1822,7 +1911,7 @@ def train_step(
     else:
         assert teacher is not None, "Online training requires a teacher module when cached_batches is None."
         for x in gold_batches:
-            with autocast_ctx(x, amp_dtype):
+            with autocast_ctx(x, amp_dtype), _fp8_context(m):
                 target, boundary = teacher_targets(teacher, x, layer)
                 hidden, top, mtp_loss = student_forward_packed(m, x, frozen_encoder=phase == "p1b")
                 assert boundary.shape == top.shape, f"boundary {boundary.shape} != top {top.shape}"
@@ -1839,6 +1928,7 @@ def train_step(
                         topk_ids=tk_ids,
                         topk_logprobs=tk_lp,
                         log_tail=l_tail,
+                        use_cce=use_cce,
                         ce_weight=1.0,
                         kl_weight=1.0,
                         temperature=1.0,
@@ -1892,7 +1982,7 @@ def train_step(
                 if n_sub == 0:
                     continue
                 frac = float(n_sub) / float(onpolicy_tokens)
-                with autocast_ctx(r_sub, amp_dtype):
+                with autocast_ctx(r_sub, amp_dtype), _fp8_context(m):
                     with torch.no_grad():
                         t_roll = teacher.model(input_ids=r_sub, use_cache=False).last_hidden_state
                     h_roll, _, _ = student_forward_packed(m, r_sub)
@@ -2252,12 +2342,13 @@ def run_training(
             loss_mode=getattr(a, "loss_mode", "dense_kl"),
             topk_kl=int(getattr(a, "topk_kl", 64)),
             cached_batches=cached_batches,
+            use_cce=getattr(a, "use_cce", False),
             phase=wsd.phase if wsd else "cosine_standard",
             per_group_grad_clip=getattr(a, "per_group_grad_clip", False),
         )
         if wsd:
             wsd.observe(step + 1, metrics)
-            metrics.update(phase=wsd.phase, group_lrs={g["name"]: g["lr"] for g in opt.param_groups})
+            metrics.update(phase=wsd.phase, group_lrs={g["name"]: float(g["lr"]) for g in opt.param_groups})
         if device.type == "cuda":
             torch.cuda.synchronize()
         duration = max(1e-6, time.monotonic() - tick)
@@ -2569,8 +2660,11 @@ def main(argv: list[str] | None = None) -> None:
         if device.type == "cuda":
             torch.cuda.empty_cache()
     if getattr(a, "fp8_training", False):
-        n_fp8 = apply_fp8_training_to_backbones(model, device)
-        print(f"[fp8] enabled torchao Float8 linear training on {n_fp8} backbone linears", flush=True)
+        n_fp8 = apply_fp8_training_to_backbones(model, device, a.fp8_recipe)
+        if a.fp8_teacher and teacher is not None:
+            count = apply_fp8_training_to_backbones(teacher, device, a.fp8_recipe)
+            print(f"[fp8] enabled {a.fp8_recipe} on {count} teacher linears", flush=True)
+        print(f"[fp8] enabled {a.fp8_recipe} Float8 linear training on {n_fp8} backbone linears", flush=True)
     if getattr(a, "compile_backbones", False) and device.type == "cuda":
         n_comp = compile_transformer_backbones(model, teacher) if teacher is not None else compile_transformer_backbones(model, nn.Module())
         print(f"[compile] enabled block-level torch.compile(dynamic=True) on {n_comp} blocks", flush=True)

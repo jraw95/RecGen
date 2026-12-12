@@ -15,6 +15,9 @@ from recgen.config import RecGenConfig, TransformerBlockConfig
 from recgen.recall import ExactMemoryStore
 from recgen.sparse_attn import QuantizedSparseLayerKVCache
 from recgen.layers import (
+    CausalSelfAttention,
+    SwiGLUMLP,
+    set_fused_kernels,
     CausalTransformerStack,
     ContextChunker,
     ContextConverter,
@@ -444,6 +447,13 @@ class RecGenModel(nn.Module):
     @property
     def meta_block_size(self) -> int:
         return self.config.meta_block_size
+
+    set_fused_kernels = staticmethod(set_fused_kernels)
+
+    def enable_packed_projections(self, enabled: bool = True) -> None:
+        for module in self.modules():
+            if isinstance(module, (CausalSelfAttention, SwiGLUMLP)):
+                module.enable_packed_projections = enabled
 
     def set_gradient_checkpointing(
         self,

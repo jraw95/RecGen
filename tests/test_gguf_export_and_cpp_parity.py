@@ -68,7 +68,7 @@ class GGUFParity(unittest.TestCase):
         dump = self.root / "logits.bin"
         out, stats = run("--model", path, "--tokens", ",".join(map(str, prompt)),
                          "--n-predict", n, "--temp", 0, "--ctx-chunks", 8,
-                         "--dump-logits", dump, "--bench", *options)
+                         "--kv-type", "f32", "--dump-logits", dump, "--bench", *options)
         ids = list(map(int, out.strip().split(b","))) if n else []
         self.assertEqual(len(ids), n)
         scores = np.fromfile(dump, dtype=np.float32).reshape(len(prompt) + n, -1)
@@ -126,27 +126,109 @@ class GGUFParity(unittest.TestCase):
         self.assertEqual(ids, [0] * 10)
         self.assertEqual(int(stats["mtp_accepted"]), 7)
         self.assertEqual(int(stats["mtp_proposed"]), 7)
+        greedy, _ = run("--model", path, "--tokens", "2,4,6,8", "--n-predict", 10, "--mtp")
+        self.assertEqual(list(map(int, greedy.split(b","))), ids)
 
     def test_quantization(self):
         model = toy(3)
         source = export_recgen_to_gguf(model.state_dict(), self.root / "model.gguf", model.config,
                                         outtype="f16")
-        for fmt in ("q4_k_m", "q8_0"):
+        for fmt in ("q4_k_m", "q4_k_pro", "q8_0"):
             dest = self.root / f"{fmt}.gguf"
             run("--quantize", source, dest, fmt)
             types = {t.name: t.tensor_type.name for t in gguf.GGUFReader(dest).tensors}
-            self.assertEqual(types["enc.0.self_attn.q_proj.weight"], "Q4_K" if fmt == "q4_k_m" else "Q8_0")
+            self.assertEqual(types["enc.0.self_attn.q_proj.weight"], "Q4_K" if fmt != "q8_0" else "Q8_0")
             for name in ("output.weight", "token_embd.weight"):
-                self.assertEqual(types[name], "Q6_K" if fmt == "q4_k_m" else "Q8_0")
+                self.assertEqual(types[name], "Q6_K" if fmt != "q8_0" else "Q8_0")
             for name in ("adapter.proj.weight", "converter.tap_projs.0.weight", "chunker.proj.weight"):
                 self.assertEqual(types[name], "F16")
             self.assertEqual(types["output_norm.weight"], "F32")
+            for layer in (0, 1):
+                for proj in ("self_attn.q_proj", "mlp.down_proj"):
+                    self.assertEqual(types[f"early.{layer}.{proj}.weight"], "Q8_0")
+            for stack in ("enc", "dec"):
+                self.assertEqual(types[f"{stack}.1.mlp.down_proj.weight"],
+                                 {"q4_k_m": "Q4_K", "q4_k_pro": "Q5_K", "q8_0": "Q8_0"}[fmt])
+            self.assertEqual(types["mtp.boundary_heads.0.gate_proj.weight"],
+                             "Q4_K" if fmt == "q4_k_m" else "Q8_0")
             args = dest, list(range(10)), 14
             ids, _, _ = self.decode(*args)
             self.assertEqual(self.decode(*args, "--mtp")[0], ids)
         for fmt in ("bf16", "q8_0"):
             dest = export_recgen_to_gguf(model, self.root / f"export-{fmt}.gguf", outtype=fmt)
             self.decode(dest, list(range(10)), 14)
+
+    def test_batched_prefill_wrap_and_causality(self):
+        path = export_recgen_to_gguf(toy(dim=64), self.root / "wrap.gguf")
+        # A non-divisor of 256 forces both a ring wrap and a global KV bucket change mid-batch.
+        prompt = [(i * 13 + 7) % 128 for i in range(4 * 269 + 2)]
+        opts = ("--ctx-chunks", 280, "--threads", 2)
+        serial, logits, stats = self.decode(path, prompt, 10, *opts, "--batch-chunks", 1)
+        batched, scores, fast = self.decode(path, prompt, 10, *opts, "--batch-chunks", 19)
+        self.assertEqual(batched, serial)
+        error = np.max(np.abs(scores - logits))
+        print("batched vs serial across ring wrap, max_abs_diff", error)
+        np.testing.assert_allclose(scores, logits, atol=1e-5, rtol=0)
+        self.assertLess(int(fast["graph_runs"]), int(stats["graph_runs"]) - 240)
+        self.assertLess(int(fast["graph_builds"]), 20)
+        changed = prompt.copy()
+        changed[4 * 257] ^= 1
+        _, altered, _ = self.decode(path, changed, 0, *opts, "--batch-chunks", 19)
+        np.testing.assert_array_equal(altered[:4 * 257 + 1], scores[:4 * 257 + 1])
+
+    def test_kv_precision_and_device_greedy(self):
+        path = export_recgen_to_gguf(toy(3, dim=128), self.root / "kv.gguf")
+        prompt = list(range(45))
+        opts = ("--ctx-chunks", 50, "--threads", 2)
+        expected, reference, base = self.decode(path, prompt, 15, *opts)
+        args = ("--model", path, "--tokens", ",".join(map(str, prompt)), "--n-predict", 15,
+                "--bench", *opts)
+        for dtype, size, tol in (("f32", 4, 0), ("f16", 2, 0.005), ("q8_0", 34 / 32, 0.05)):
+            with self.subTest(kv=dtype):
+                flags = ("--kv-type", dtype, "--cpu-embd")
+                ids, scores, stats = self.decode(path, prompt, 15, *opts, *flags)
+                self.assertEqual(ids, expected)
+                print(dtype, "KV vs f32, max_abs_diff", np.max(np.abs(scores - reference)))
+                np.testing.assert_allclose(scores, reference, atol=tol, rtol=0)
+                for key in ("coarse_kv_bytes", "coarse_capacity_bytes", "local_kv_bytes"):
+                    self.assertEqual(int(stats[key]), int(base[key]) * size / 4)
+                self.assertEqual(int(stats["host_embedding_bytes"]), 128 * 128 * 4)
+                for mtp in ((), ("--mtp",)):
+                    out, counts = run(*args, *flags, *mtp, "--device", "CPU")
+                    self.assertEqual(list(map(int, out.split(b","))), ids)
+                    self.assertLess(int(counts["graph_builds"]), int(counts["graph_runs"]))
+        default, stats = run(*args)
+        self.assertEqual(list(map(int, default.split(b","))), expected)
+        self.assertEqual(int(stats["local_kv_bytes"]), int(base["local_kv_bytes"]) // 2)
+        self.assertEqual(int(stats["readback_bytes"]), 15 * 4)
+
+    def test_seeded_top_k_top_p_matches_full_logits(self):
+        path = export_recgen_to_gguf(toy(3, dim=128), self.root / "sampling.gguf")
+        args = ("--model", path, "--tokens", "2,5,8,7", "--n-predict", 18,
+                "--temp", 0.7, "--top-k", 8, "--top-p", 0.8, "--seed", 5)
+        reference, _ = run(*args, "--dump-logits", self.root / "sample.bin")
+        sampled, stats = run(*args, "--bench")
+        self.assertEqual(sampled, reference)
+        self.assertEqual(int(stats["readback_bytes"]), 18 * 8 * (4 + 4))
+        self.assertEqual(run(*args, "--mtp")[0], reference)
+        self.assertEqual(run(*args, "--top-k", 1)[0], run(*args, "--temp", 0)[0])
+
+    def test_early_metadata_independent_of_decoder(self):
+        from convert_recgen_to_gguf import _metadata
+        cfg = toy(dim=64).config
+        cfg = replace(cfg, decoders=(replace(cfg.decoders[0], num_layers=10, physical_layers=6),))
+        path = self.root / "meta.gguf"
+        writer = gguf.GGUFWriter(path, "nanbeige_recgen")
+        try:
+            _metadata(writer, cfg)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_ti_data_to_file()
+        finally:
+            writer.close()
+        fields = gguf.GGUFReader(path).fields
+        self.assertEqual(fields["nanbeige_recgen.early_n_layer_phys"].contents(), 2)
+        self.assertEqual(fields["nanbeige_recgen.decoder_n_layer_phys"].contents(), 6)
 
     def test_stripped_checkpoint_and_prompt(self):
         from safetensors.torch import save_file
@@ -171,7 +253,7 @@ class GGUFParity(unittest.TestCase):
                         "--ckpt", str(ckpt), "--recgen-config", str(config), "--base-model", str(base),
                         "--outtype", "f32", "--output", str(path)], env=CPU, check=True, timeout=60)
         dump = self.root / "prompt.bin"
-        run("--model", path, "--prompt", "abab", "--n-predict", 6, "--dump-logits", dump)
+        run("--model", path, "--prompt", "abab", "--n-predict", 6, "--kv-type", "f32", "--dump-logits", dump)
         scores = np.fromfile(dump, dtype=np.float32).reshape(8, -1)
         ids, token_scores, _ = self.decode(path, [2, 2], 6)
         np.testing.assert_array_equal(scores, token_scores)
@@ -198,7 +280,7 @@ class GGUFParity(unittest.TestCase):
         expected = model(sequence).logits[0].numpy()
         model.pack_inference_projections()
         path = export_recgen_to_gguf(model, self.root / "packed.gguf")
-        args = ("--model", path, "--ctx-chunks", 37, "--n-predict", 14,
+        args = ("--model", path, "--ctx-chunks", 37, "--n-predict", 14, "--kv-type", "f32",
                 "--tokens", ",".join(map(str, prompt[0].tolist())), "--bench")
         plain, stats = run(*args)
         self.assertEqual(list(map(int, plain.split(b","))), sequence[0, 134:].tolist())

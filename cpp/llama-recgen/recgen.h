@@ -4,7 +4,9 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -32,8 +34,14 @@ struct stack {
     int count, physical, dim, heads, kv_heads, width, rotary, loop;
     float theta, eps;
     std::vector<layer> layers;
-    stack(const file & f, ggml_context * ctx, const std::string & name, int capacity);
+    stack(const file & f, ggml_context * ctx, const std::string & name, int capacity, ggml_type type, int batch = 1);
     size_t bytes(int positions) const;
+    size_t allocated_bytes() const;
+};
+
+struct prediction {
+    tokens drafts, ids;
+    std::vector<float> logits;
 };
 
 class graph;
@@ -41,27 +49,37 @@ class graph;
 class runtime {
     friend class graph;
     const file & f;
-    ggml_backend_ptr backend;
-    ggml_backend_buffer_ptr weights;
-    ggml_gallocr_ptr allocator;
+    ggml_backend_ptr backend, cpu;
+    ggml_backend_buffer_ptr weights, host_embedding;
     ggml_context_ptr state;
     ggml_backend_buffer_ptr memory;
     tensor embed, top;
     tokens taps;
     std::vector<tensor> hidden;
-    int last = -1;
+    int last = -1, active = 0, committed = 0;
+    using decode_key = std::tuple<int, int, int, int, bool>;
+    std::map<decode_key, std::unique_ptr<graph>> decoders;
+    std::unique_ptr<graph> single, prefill;
     float eps;
 public:
-    const int chunk, overlap, prefix, vocab, drafts, capacity;
+    const int chunk, overlap, prefix, vocab, drafts, capacity, batch_chunks;
     stack enc, early, dec;
     int position = 0;
-    size_t weight_bytes = 0;
-    runtime(const file & f, int capacity, int threads, const std::string & device);
+    size_t weight_bytes = 0, host_bytes = 0, graph_builds = 0, graph_runs = 0, readback_bytes = 0;
+    const char * device_name() const { return ggml_backend_name(backend.get()); }
+    runtime(const file & f, int capacity, int threads, const std::string & device,
+            ggml_type kv_type = GGML_TYPE_F16, int batch = 64, bool cpu_embd = false);
+    ~runtime();
     void commit(const tokens & block);
-    tokens draft(int n);
+    void commit_batch(const tokens & blocks);
+    // Select the prefix after a chunk in the most recent batch for teacher forcing.
+    void select_chunk(int index, int token);
+    // Populate local KV for a partial prompt without computing the output projection.
+    void prime(const tokens & input);
     // At offset zero, prepend the latent prefix and overlap. Otherwise input
     // starts with y[offset-1]. Reusing an earlier offset rolls back drafts.
-    std::vector<float> decode(int offset, const tokens & input);
+    // candidates: 0 = full logits, 1 = greedy IDs, >1 = top-k IDs and scores.
+    const prediction & decode(int offset, const tokens & input, int candidates = 0, int draft_count = 0);
 };
 
 } // namespace recgen

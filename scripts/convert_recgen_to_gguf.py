@@ -55,7 +55,7 @@ def _metadata(writer, cfg):
         "decoder_overlap_width": cfg.decoder_overlap_tokens,
         "converter_prefix_len": cfg.converter_prefix_lengths[0],
         "early_token_layers": cfg.early_token_layers, "mtp_draft_steps": cfg.mtp_draft_steps,
-        "early_n_layer_phys": cfg.decoders[0].physical_layers or cfg.early_token_layers,
+        "early_n_layer_phys": cfg.early_token_layers,
     }.items():
         writer.add_uint32(f"{ARCH}.{name}", value)
     writer.add_float32(f"{ARCH}.eps", cfg.rms_norm_eps)

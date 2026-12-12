@@ -9,16 +9,19 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 using recgen::tokens;
 using std::string;
 
 struct options {
-    string model, prompt, dump, device = "CPU";
+    string model, prompt, dump, device = "auto";
     tokens ids;
-    bool text = false, bench = false, mtp = false;
-    int predict = 32, capacity = 2048, threads = 2;
-    float temp = 0;
+    bool text = false, bench = false, mtp = false, cpu_embd = false;
+    int predict = 32, capacity = 2048, threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    int batch = 64, top_k = 0, seed = -1;
+    float temp = 0, top_p = 1;
+    ggml_type kv_type = GGML_TYPE_F16;
 };
 
 static int parse_int(const string & s) {
@@ -50,6 +53,18 @@ static options parse(int argc, char ** argv) {
         }
         else if (arg == "--dump-logits") { o.dump = next(); }
         else if (arg == "--device")      { o.device = next(); }
+        else if (arg == "--cpu-embd")    { o.cpu_embd = true; }
+        else if (arg == "--batch-chunks") { o.batch = parse_int(next()); }
+        else if (arg == "--top-k")       { o.top_k = parse_int(next()); }
+        else if (arg == "--top-p")       { o.top_p = std::stof(next()); }
+        else if (arg == "--seed")        { o.seed = parse_int(next()); }
+        else if (arg == "--kv-type") {
+            auto type = next();
+            if (type == "f16")       { o.kv_type = GGML_TYPE_F16; }
+            else if (type == "f32")  { o.kv_type = GGML_TYPE_F32; }
+            else if (type == "q8_0") { o.kv_type = GGML_TYPE_Q8_0; }
+            else { throw std::invalid_argument("Expected --kv-type f16, q8_0 or f32"); }
+        }
         else if (arg == "--ctx-chunks")  { o.capacity = parse_int(next()); }
         else if (arg == "--n-predict")   { o.predict = parse_int(next()); }
         else if (arg == "--threads")     { o.threads = parse_int(next()); }
@@ -58,9 +73,12 @@ static options parse(int argc, char ** argv) {
         else if (arg == "--mtp")         { o.mtp = true; }
         else { throw std::invalid_argument("Unknown option: " + arg); }
     }
-    if (!o.capacity || !o.threads || o.model.empty() || o.text != o.ids.empty() ||
-        !std::isfinite(o.temp) || o.temp < 0 || (o.mtp && o.temp != 0)) {
-        throw std::invalid_argument("Specify model and exactly one prompt source. MTP requires greedy sampling.");
+    if (o.model.empty() || o.text != o.ids.empty()) {
+        throw std::invalid_argument("Specify model and exactly one prompt source");
+    }
+    if (!o.capacity || !o.threads || !o.batch || !std::isfinite(o.temp) || o.temp < 0 ||
+        !(o.top_p > 0 && o.top_p <= 1)) {
+        throw std::invalid_argument("Invalid context, thread count, batch size or sampling parameters");
     }
     return o;
 }
@@ -108,18 +126,57 @@ static string detokenize(const llama_vocab * vocab, const tokens & ids) {
     return text;
 }
 
-static int sample(const float * logits, int vocab, float temp) {
-    auto best = std::max_element(logits, logits + vocab);
-    if (temp == 0) {
-        return best - logits;
+class sampler {
+    struct candidate { int id; double value; };
+    std::vector<candidate> pool;
+    std::mt19937 rng;
+    const options & opt;
+public:
+    explicit sampler(const options & o) : rng(o.seed < 0 ? std::random_device{}() : unsigned(o.seed)), opt(o) {}
+
+    int sample(const recgen::prediction & pred, int row, int vocab) {
+        if (pred.logits.empty()) {
+            return pred.ids[row];
+        }
+        const int n = pred.ids.empty() ? vocab : int(pred.ids.size() / (pred.drafts.size() + 1));
+        const auto logits = pred.logits.data() + row * n;
+        if (opt.temp == 0) {
+            return std::max_element(logits, logits + n) - logits;
+        }
+        pool.resize(n);
+        for (int i = 0; i < n; ++i) {
+            pool[i] = {pred.ids.empty() ? i : pred.ids[row * n + i], logits[i]};
+        }
+        int keep = opt.top_k ? std::min(opt.top_k, n) : n;
+        auto better = [](const candidate & a, const candidate & b) {
+            return a.value == b.value ? a.id < b.id : a.value > b.value;
+        };
+        // ggml_top_k does not guarantee sorted output.
+        if (keep < n || opt.top_p < 1 || !pred.ids.empty()) {
+            std::partial_sort(pool.begin(), pool.begin() + keep, pool.end(), better);
+        }
+        double best = std::min_element(pool.begin(), pool.begin() + keep, better)->value;
+        double total = 0;
+        for (int i = 0; i < keep; ++i) {
+            total += std::exp((pool[i].value - best) / opt.temp);
+            pool[i].value = total;
+        }
+        if (opt.top_p < 1) {
+            double limit = opt.top_p * total;
+            while (keep > 1 && pool[keep - 2].value >= limit) {
+                --keep;
+            }
+            total = pool[keep - 1].value;
+        }
+        double draw = std::uniform_real_distribution<double>(0, total)(rng);
+        for (int i = 0; i + 1 < keep; ++i) {
+            if (draw < pool[i].value) {
+                return pool[i].id;
+            }
+        }
+        return pool[keep - 1].id;
     }
-    static std::mt19937 rng(std::random_device{}());
-    std::vector<double> p(vocab);
-    for (int i = 0; i < vocab; ++i) {
-        p[i] = std::exp((logits[i] - *best) / temp);
-    }
-    return std::discrete_distribution<int>(p.begin(), p.end())(rng);
-}
+};
 
 static void generate(options o) {
     recgen::file f(o.model);
@@ -136,7 +193,8 @@ static void generate(options o) {
             throw std::invalid_argument("Token outside vocabulary");
         }
     }
-    recgen::runtime r(f, o.capacity, o.threads, o.device);
+    recgen::runtime r(f, o.capacity, o.threads, o.device, o.kv_type, o.batch, o.cpu_embd);
+    sampler sampling(o);
     if (o.mtp && !r.drafts) {
         throw std::invalid_argument("No MTP heads in model");
     }
@@ -152,20 +210,37 @@ static void generate(options o) {
     tokens block, generated;
     int passes = 0, accepted = 0, proposed = 0;
     using clock = std::chrono::steady_clock;
+    int candidates = !o.dump.empty() ? 0 : o.temp == 0 ? 1 : std::min(o.top_k, r.vocab);
     auto start = clock::now();
-    for (size_t i = 0; i < o.ids.size(); i += r.chunk) {
-        int n = std::min<size_t>(r.chunk, o.ids.size() - i);
-        block.assign(o.ids.begin() + i, o.ids.begin() + i + n);
-        if (dump.is_open() || n != r.chunk) {
-            // Row j predicts y_j before it is consumed, including at j=0.
-            auto logits = r.decode(0, tokens(block.begin(), block.end() - 1));
-            if (dump.is_open()) {
-                dump.write(reinterpret_cast<const char *>(logits.data()), n * stride);
-            }
+    auto score_prompt = [&](size_t i, int n) {
+        const auto & pred = r.decode(0, tokens(o.ids.begin() + i, o.ids.begin() + i + n - 1));
+        dump.write(reinterpret_cast<const char *>(pred.logits.data()), n * stride);
+    };
+    size_t cursor = 0;
+    while (o.ids.size() - cursor >= size_t(r.chunk)) {
+        int n = std::min<size_t>(r.batch_chunks, (o.ids.size() - cursor) / r.chunk);
+        size_t end = cursor + size_t(n) * r.chunk;
+        if (dump.is_open()) {
+            score_prompt(cursor, r.chunk);
         }
-        if (n == r.chunk) {
-            r.commit(block);
-            block.clear();
+        r.commit_batch(tokens(o.ids.begin() + cursor, o.ids.begin() + end));
+        if (dump.is_open() && n > 1) {
+            // Each prompt chunk is predicted from the preceding encoder row.
+            for (int j = 1; j < n; ++j) {
+                size_t i = cursor + size_t(j) * r.chunk;
+                r.select_chunk(j - 1, o.ids[i - 1]);
+                score_prompt(i, r.chunk);
+            }
+            r.select_chunk(n - 1, o.ids[end - 1]);
+        }
+        cursor = end;
+    }
+    block.assign(o.ids.begin() + cursor, o.ids.end());
+    if (!block.empty()) {
+        if (dump.is_open()) {
+            score_prompt(cursor, block.size());
+        } else if (o.predict) {
+            r.prime(tokens(block.begin(), block.end() - 1));
         }
     }
     auto prefilled = clock::now();
@@ -174,25 +249,22 @@ static void generate(options o) {
         tokens input;
         if (offset) {
             input.push_back(block.back());
-        } else if (o.mtp) {
-            int k = std::min(r.drafts, o.predict - int(generated.size()) - 1);
-            if (k) {
-                input = r.draft(k);
-                ++passes;
-                proposed += k;
-            }
         }
-        auto logits = r.decode(offset, input);
-        int k = offset ? 0 : int(input.size());
+        int k = offset || !o.mtp ? 0 : std::min(r.drafts, o.predict - int(generated.size()) - 1);
+        if (k) {
+            ++passes;
+            proposed += k;
+        }
+        const auto & pred = r.decode(offset, input, candidates, k);
         for (int j = 0; j <= k; ++j) {
-            auto row = logits.data() + j * r.vocab;
-            int id = sample(row, r.vocab, o.temp);
+            // Sample only the target. Reuse the next row iff its proposed prefix matches.
+            int id = sampling.sample(pred, j, r.vocab);
             if (dump.is_open()) {
-                dump.write(reinterpret_cast<const char *>(row), stride);
+                dump.write(reinterpret_cast<const char *>(pred.logits.data() + j * r.vocab), stride);
             }
             block.push_back(id);
             generated.push_back(id);
-            if (j == k || id != input[j]) {
+            if (j == k || id != pred.drafts[j]) {
                 break;
             }
             ++accepted;
@@ -223,7 +295,11 @@ static void generate(options o) {
         std::cerr << "prefill_tok_s=" << (pre ? o.ids.size() / pre : 0)
                   << " decode_tok_s=" << (dec ? generated.size() / dec : 0)
                   << " coarse_kv_bytes=" << coarse << " coarse_kv_MiB=" << coarse / mib
-                  << " coarse_capacity_bytes=" << r.enc.bytes(r.capacity)
+                  << " coarse_capacity_bytes=" << r.enc.allocated_bytes()
+                  << " graph_builds=" << r.graph_builds << " graph_runs=" << r.graph_runs
+                  << " readback_bytes=" << r.readback_bytes
+                  << " host_embedding_bytes=" << r.host_bytes << " device=" << r.device_name()
+                  << " kv_type=" << ggml_type_name(o.kv_type)
                   << " local_kv_bytes=" << local << " local_kv_MiB=" << local / mib
                   << " weight_bytes=" << r.weight_bytes << " weight_MiB=" << r.weight_bytes / mib
                   << " mtp_passes=" << passes << " mtp_proposed=" << proposed
@@ -234,15 +310,22 @@ static void generate(options o) {
 int main(int argc, char ** argv) {
     if (argc == 1 || string(argv[1]) == "--help") {
         std::cout << "llama-recgen --model FILE (--prompt TEXT | --tokens 1,2,3) [--n-predict N] [--temp T]\n"
-                     "  [--ctx-chunks N] [--device CPU] [--threads N] [--mtp] [--bench] [--dump-logits FILE]\n"
+                     "  [--ctx-chunks N] [--batch-chunks 64] [--device auto|CPU|NAME] [--threads N] [--cpu-embd]\n"
+                     "  [--kv-type f16|q8_0|f32] [--mtp] [--top-k K] [--top-p P] [--seed N] [--bench] [--dump-logits FILE]\n"
                      "  Logits are raw float32 [prompt + generated, vocab], one row per target token.\n"
-                     "llama-recgen --quantize INPUT OUTPUT q4_k_m|q8_0\n";
+                     "llama-recgen --list-devices\n"
+                     "llama-recgen --quantize INPUT OUTPUT q4_k_m|q4_k_pro|q8_0\n";
         return 0;
     }
     llama_backend_init();
     int status = 0;
     try {
-        if (argc == 5 && string(argv[1]) == "--quantize") {
+        if (argc == 2 && string(argv[1]) == "--list-devices") {
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                auto dev = ggml_backend_dev_get(i);
+                std::cout << ggml_backend_dev_name(dev) << "  " << ggml_backend_dev_description(dev) << '\n';
+            }
+        } else if (argc == 5 && string(argv[1]) == "--quantize") {
             recgen::file(argv[2]).quantize(argv[3], argv[4]);
         } else {
             generate(parse(argc, argv));

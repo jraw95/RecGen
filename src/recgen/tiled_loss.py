@@ -142,9 +142,12 @@ def _divergence(log_p, log_q, kind, beta):
         return torch.zeros_like(kl), kl, torch.zeros_like(p)
     mix = torch.logaddexp(log_p + math.log(beta), log_q + math.log1p(-beta))
     q = log_q.exp()
-    student = (1 - beta) * torch.where(q > 0, q * (log_q - mix), 0.)
+    # Fisher-information normalization: JSD_beta(p || q) = beta*(1-beta)*KL(p || q) + O(||q-p||^3),
+    # so dividing by beta*(1-beta) preserves unit Fisher curvature matching forward_kl across beta in (0, 1).
+    inv_fisher = 1.0 / (beta * (1.0 - beta))
+    student = (1.0 - beta) * torch.where(q > 0, q * (log_q - mix), 0.)
     teacher = beta * torch.where(p > 0, p * (log_p - mix), 0.)
-    return (teacher + student).sum(-1), kl, student
+    return (teacher + student).sum(-1) * inv_fisher, kl, student * inv_fisher
 
 
 def _row_weights(kl, offsets, difficulty, sequence_length):
@@ -482,20 +485,25 @@ class _IndexedLogits(torch.autograd.Function):
         ctx.rows = 256
         ctx.kernel = None
         out = h.new_empty(ids.shape, dtype=torch.float32)
-        if h.is_cuda and w.size(1) <= 8192:
+        if h.is_cuda:
             try:
                 from .indexed_dot import indexed_dot_fwd, indexed_dot_bwd, triton
             except ImportError:
                 pass
             else:
-                indexed_dot_fwd[(ids.numel(),)](h, w, ids, out, ids.size(1), w.size(1),
-                                                triton.next_power_of_2(w.size(1)))
+                k_dim = ids.size(1)
+                block_k = min(64, max(16, triton.next_power_of_2(k_dim)))
+                block_d = 64 if block_k >= 32 else 128
+                indexed_dot_fwd[(len(h),)](
+                    h, w, ids, out, k_dim, w.size(1), block_k, block_d
+                )
                 ctx.kernel = indexed_dot_bwd
                 return out
         dtype = h.dtype if h.is_cuda else torch.float32
         for start in range(0, len(h), ctx.rows):
             sl = slice(start, start + ctx.rows)
-            out[sl] = torch.bmm(w[ids[sl]].to(dtype), h[sl, :, None].to(dtype)).squeeze(-1)
+            idx_sl = ids[sl].long()
+            out[sl] = torch.bmm(w[idx_sl].to(dtype), h[sl, :, None].to(dtype)).squeeze(-1)
         return out
 
     @staticmethod
@@ -511,12 +519,13 @@ class _IndexedLogits(torch.autograd.Function):
             dtype = h.dtype if h.is_cuda else torch.float32
             for start in range(0, len(h), ctx.rows):
                 sl = slice(start, start + ctx.rows)
+                idx_sl = ids[sl].long()
                 g = grad[sl, :, None]
                 if dh is not None:
-                    dh[sl] = torch.bmm(g.transpose(1, 2).to(dtype), w[ids[sl]].to(dtype)).squeeze(1)
+                    dh[sl] = torch.bmm(g.transpose(1, 2).to(dtype), w[idx_sl].to(dtype)).squeeze(1)
                 if dw is not None:
                     delta = g * h[sl, None].float()
-                    dw.index_add_(0, ids[sl].flatten(), delta.flatten(0, 1))
+                    dw.index_add_(0, idx_sl.flatten(), delta.flatten(0, 1))
         return dh, None if dw is None else dw.to(w.dtype), None
 
 
@@ -525,10 +534,32 @@ def _has_return_lse(linear_ce):
     return "return_lse" in signature(linear_ce).parameters
 
 
+def _cce_tail_ratio(log_p_tail, log_q_tail, score_tail, kind, beta):
+    """Compute score_tail / q_tail safely without catastrophic 0/0 division on small tails."""
+    if kind == "skew_jsd":
+        if beta in (0.0, 1.0):
+            return torch.zeros_like(log_q_tail)
+        # Analytical cancellation for Fisher-normalized skew_jsd:
+        #   score_tail = (1 / beta) * q_tail * (log_q_tail - log_mix_tail)
+        #   => score_tail / q_tail = (log_q_tail - log_mix_tail) / beta
+        #                          = -logaddexp(log(1 - beta), log(beta) + log_p_tail - log_q_tail) / beta
+        log_ratio = torch.where(
+            torch.isfinite(log_p_tail),
+            log_p_tail - log_q_tail,
+            torch.full_like(log_q_tail, -torch.inf),
+        )
+        diff = -torch.logaddexp(
+            torch.full_like(log_q_tail, math.log1p(-beta)),
+            log_ratio + math.log(beta),
+        )
+        return (diff / beta).clamp(-1e4, 1e4)
+    return (score_tail / log_q_tail.exp().clamp_min(1e-4)).clamp(-1e4, 1e4)
+
+
 def _cce_bucket_kd(h, w, targets, ids, lp, tail, ce_weight, kl_weight, tile_size, linear_ce,
                    kind="forward_kl", beta=0.25, offsets=None, difficulty=False, sequence_length=None):
     """Differentiate the dense normalizer via CCE and the retained logits via indexed dots."""
-    ids = ids.long()
+    ids_idx = ids if (h.is_cuda and ids.dtype in (torch.int32, torch.int64)) else ids.long()
     x = h.to(w.dtype)
     options = dict(reduction="none", filter_eps=1e-6 if x.is_cuda else None, impl="cce")
     if _has_return_lse(linear_ce):
@@ -536,17 +567,18 @@ def _cce_bucket_kd(h, w, targets, ids, lp, tail, ce_weight, kl_weight, tile_size
     else:
         ce = linear_ce(x, w, targets.long(), **options)
         lse = ce + _IndexedLogits.apply(x, w, targets.long()[:, None]).squeeze(1)
-    top = _IndexedLogits.apply(x, w, ids)
+    top = _IndexedLogits.apply(x, w, ids_idx)
     with torch.no_grad():
         log_q = top - lse.float()[:, None]
         mass = torch.logsumexp(log_q, -1)
-        # CPU reference callers can use the exact cancellation-free reduction.
-        exact = not x.is_cuda and bool(mass.amax() > -1e-3)
-        log_tail = _log1mexp_neg(mass).clamp_min(math.log(1e-4))
+        # CPU reference callers can use the exact cancellation-free reduction when mass saturates.
+        exact = not x.is_cuda and bool(mass.amax() > (-1e-5 if kind == "skew_jsd" else -1e-3))
+        log_tail_min = math.log(1e-7) if kind == "skew_jsd" else math.log(1e-4)
+        log_tail = _log1mexp_neg(mass).clamp_min(log_tail_min)
         teacher = _distribution(lp, tail, True)
         value, kl, score = _divergence(teacher, torch.cat((log_q, log_tail[:, None]), -1), kind, beta)
         weights = _row_weights(kl, offsets, difficulty, sequence_length)
-        ratio = (score[:, -1] / log_tail.exp().clamp_min(1e-4)).clamp(-1e4, 1e4)
+        ratio = _cce_tail_ratio(teacher[:, -1], log_tail, score[:, -1], kind, beta)
         alpha = (ratio - score.sum(-1)).clamp(-1e4, 1e4)
         correction = score[:, :-1] - ratio[:, None] * log_q.exp()
     if exact:

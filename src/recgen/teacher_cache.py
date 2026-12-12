@@ -198,6 +198,7 @@ class CachedTeacherBatch:
     teacher_id: str | None = None
 
     tap_hiddens: dict[int, torch.Tensor] | None = None
+    is_selfgen: torch.Tensor | None = None  # optional (B,) bool mask for dual-mode KD
 
     def to(self, device: torch.device, non_blocking: bool = True) -> "CachedTeacherBatch":
         def move(t):
@@ -205,7 +206,8 @@ class CachedTeacherBatch:
         return replace(self, input_ids=move(self.input_ids), topk_ids=move(self.topk_ids),
                        topk_logprobs=move(self.topk_logprobs), log_tail=move(self.log_tail),
                        boundary_hiddens=move(self.boundary_hiddens), labels=move(self.labels),
-                       tap_hiddens={i: move(t) for i, t in self.tap_hiddens.items()} if self.tap_hiddens else None)
+                       tap_hiddens={i: move(t) for i, t in self.tap_hiddens.items()} if self.tap_hiddens else None,
+                       is_selfgen=move(self.is_selfgen))
 
 
 def _file_sha256_and_size(path: Path) -> tuple[str, int]:
@@ -1044,6 +1046,15 @@ class CachedTeacherBatchIterator:
                     _open_validated(f"tap_{i}.i8", "<i1", (*shape, dim)),
                     _open_validated(f"tap_{i}_scales.fp16", "<f2", (*shape, dim // group)),
                 )
+        self._is_selfgen: np.ndarray | None = None
+        sg_rows = int(self.meta.get("self_gen_rows") or 0)
+        sg_seed = self.meta.get("self_gen_seed")
+        if sg_rows > 0 and sg_seed is not None:
+            mask = np.zeros(self.num_sequences, dtype=np.bool_)
+            rng = np.random.default_rng(int(sg_seed))
+            destinations = rng.choice(self.num_sequences, min(sg_rows, self.num_sequences), replace=False)
+            mask[destinations] = True
+            self._is_selfgen = mask
         self._epoch = self.cursor // self.num_sequences
         self._order = self._make_order(self._epoch)
 
@@ -1146,6 +1157,15 @@ class CachedTeacherBatchIterator:
         if "seed" in state:
             self.seed = int(state["seed"])
         self.cursor = cursor
+        self._is_selfgen: np.ndarray | None = None
+        sg_rows = int(self.meta.get("self_gen_rows") or 0)
+        sg_seed = self.meta.get("self_gen_seed")
+        if sg_rows > 0 and sg_seed is not None:
+            mask = np.zeros(self.num_sequences, dtype=np.bool_)
+            rng = np.random.default_rng(int(sg_seed))
+            destinations = rng.choice(self.num_sequences, min(sg_rows, self.num_sequences), replace=False)
+            mask[destinations] = True
+            self._is_selfgen = mask
         self._epoch = self.cursor // self.num_sequences
         self._order = self._make_order(self._epoch)
 
@@ -1198,6 +1218,8 @@ class CachedTeacherBatchIterator:
         for i, (q, scales) in self._extra_maps.items():
             read(f"tap_{i}", q)
             read(f"scale_{i}", scales)
+        if self._is_selfgen is not None:
+            read("is_selfgen", self._is_selfgen)
         return raw, self.meta
 
 
@@ -1242,6 +1264,7 @@ def unpack_v3_batch_on_device(batch, device="cpu") -> CachedTeacherBatch:
         input_ids=raw["ids"].long(), topk_ids=top, topk_logprobs=lp,
         log_tail=raw["tail"].float() if "tail" in raw else None,
         boundary_hiddens=last, tap_hiddens=taps or None,
+        is_selfgen=raw.get("is_selfgen"),
         temperature=meta["temperature"], boundary_layer_idx=meta.get("boundary_layer_idx"),
         meta_block_size=meta.get("meta_block_size", 4), vocab_size=meta["vocab_size"],
         hidden_size=meta["hidden_size"], teacher_id=meta.get("teacher_id"))

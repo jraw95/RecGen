@@ -15,7 +15,7 @@ Features:
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import fields as dataclass_fields, replace
 import gc
@@ -30,9 +30,10 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 from urllib.error import HTTPError
 from urllib.request import urlopen
+import zlib
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
@@ -86,28 +87,72 @@ def parse_int_list(spec: str) -> tuple[int, ...]:
     return tuple(int(tok.strip()) for tok in s.split(",") if tok.strip())
 
 
-def format_qwen3_chat(user_text: str, assistant_text: str, with_system: bool = False) -> str:
-    """Exact Qwen3 no-think ChatML formatting."""
+REASONING_MODEL_MARKERS = ("nanbeige", "qwen3", "qwq", "r1", "think", "reason")
+
+
+def resolve_enable_thinking(mode: str | bool, model_id: str) -> bool:
+    """Resolve --enable-thinking ('auto'|'true'|'false'|bool) for a given model_id."""
+    if isinstance(mode, bool):
+        return mode
+    norm = str(mode).strip().lower()
+    if norm in ("true", "1", "yes", "on"):
+        return True
+    if norm in ("false", "0", "no", "off"):
+        return False
+    if norm == "auto":
+        lower = model_id.lower()
+        return any(marker in lower for marker in REASONING_MODEL_MARKERS)
+    raise ValueError(f"Unsupported enable_thinking mode: {mode!r}")
+
+
+def format_qwen3_chat(
+    user_text: str,
+    assistant_text: str,
+    with_system: bool = False,
+    enable_thinking: bool = False,
+    thinking_text: str | None = None,
+) -> str:
+    """ChatML formatting with configurable <think> reasoning block preservation."""
     parts: list[str] = []
     if with_system:
         parts.append("<|im_start|>system\nYou are a helpful, concise assistant.<|im_end|>\n")
     parts.append(f"<|im_start|>user\n{user_text}<|im_end|>\n")
-    parts.append(f"<|im_start|>assistant\n<think>\n\n</think>\n\n{assistant_text}<|im_end|>")
+    if enable_thinking:
+        if thinking_text is not None:
+            body = f"<think>\n{thinking_text}\n</think>\n\n{assistant_text}"
+        else:
+            body = assistant_text
+    else:
+        body = f"<think>\n\n</think>\n\n{assistant_text}"
+    parts.append(f"<|im_start|>assistant\n{body}<|im_end|>")
     return "".join(parts)
 
 
-def format_chat_turn(tok: Any | None, user_text: str, assistant_text: str, with_system: bool = True) -> str:
+def format_chat_turn(
+    tok: Any | None,
+    user_text: str,
+    assistant_text: str,
+    with_system: bool = True,
+    enable_thinking: bool = True,
+    thinking_text: str | None = None,
+) -> str:
     """Format a chat turn using the model's native chat template when available, else ChatML."""
+    asst_content = assistant_text
+    if enable_thinking and thinking_text is not None and "<think>" not in assistant_text:
+        asst_content = f"<think>\n{thinking_text}\n</think>\n\n{assistant_text}"
     if tok is not None and getattr(tok, "chat_template", None) and hasattr(tok, "apply_chat_template"):
         msgs: list[dict[str, str]] = []
         if with_system:
             msgs.append({"role": "system", "content": "You are a helpful, concise assistant."})
         msgs.append({"role": "user", "content": user_text})
-        msgs.append({"role": "assistant", "content": assistant_text})
+        msgs.append({"role": "assistant", "content": asst_content})
         try:
             return str(
                 tok.apply_chat_template(
-                    msgs, tokenize=False, add_generation_prompt=False, enable_thinking=False
+                    msgs,
+                    tokenize=False,
+                    add_generation_prompt=False,
+                    enable_thinking=bool(enable_thinking),
                 )
             )
         except TypeError:
@@ -117,7 +162,72 @@ def format_chat_turn(tok: Any | None, user_text: str, assistant_text: str, with_
                 pass
         except Exception:
             pass
-    return format_qwen3_chat(user_text, assistant_text, with_system=with_system)
+    return format_qwen3_chat(
+        user_text,
+        assistant_text,
+        with_system=with_system,
+        enable_thinking=enable_thinking,
+        thinking_text=thinking_text,
+    )
+
+
+def detect_repetition_loop(
+    text: str,
+    token_ids: Sequence[int] | None = None,
+    *,
+    min_4grams: int = 12,
+    unique_4gram_threshold: float = 0.65,
+    min_zlib_bytes: int = 80,
+    zlib_ratio_threshold: float = 0.48,
+) -> dict[str, Any]:
+    """Composite anti-loop gate combining 4-gram repetition ratio, 6-gram 3x, and zlib ratio."""
+    words = re.findall(r"\w+|[^\w\s]", text.lower())
+    units: Sequence[Any] = words if len(words) >= 4 else (list(token_ids) if token_ids is not None else words)
+    n = len(units)
+
+    # 1. 4-gram repetition ratio (catches alternating / short-phrase loops missed by adjacent 6-gram checks).
+    if n >= 4:
+        ngrams4 = [tuple(units[i : i + 4]) for i in range(n - 3)]
+        unique_4gram_ratio = len(set(ngrams4)) / float(len(ngrams4))
+        low_unique_4gram = (len(ngrams4) >= min_4grams) and (unique_4gram_ratio < unique_4gram_threshold)
+    else:
+        unique_4gram_ratio = 1.0
+        low_unique_4gram = False
+
+    # 2. 6-gram >=3x occurrence (both global frequency and legacy strict adjacent 6-gram 3x).
+    looped_6gram_3x = False
+    looped_adjacent_6gram_3x = False
+    if n >= 6:
+        ngrams6 = [tuple(units[i : i + 6]) for i in range(n - 5)]
+        counts6 = Counter(ngrams6)
+        looped_6gram_3x = max(counts6.values(), default=0) >= 3
+        if n >= 18:
+            for i in range(n - 17):
+                g = ngrams6[i]
+                if ngrams6[i + 6] == g and ngrams6[i + 12] == g:
+                    looped_adjacent_6gram_3x = True
+                    break
+
+    # 3. zlib compression ratio (catches multi-sentence / variable-period template loops).
+    raw = text.encode("utf-8")
+    if raw:
+        zlib_compression_ratio = len(zlib.compress(raw, level=6)) / float(len(raw))
+        low_zlib_ratio = (len(raw) >= min_zlib_bytes) and (zlib_compression_ratio < zlib_ratio_threshold)
+    else:
+        zlib_compression_ratio = 1.0
+        low_zlib_ratio = False
+
+    looped = bool(looped_6gram_3x or low_unique_4gram or low_zlib_ratio)
+    return {
+        "looped": looped,
+        "looped_6gram_3x": bool(looped_6gram_3x),
+        "looped_adjacent_6gram_3x": bool(looped_adjacent_6gram_3x),
+        "low_unique_4gram": bool(low_unique_4gram),
+        "low_zlib_ratio": bool(low_zlib_ratio),
+        "unique_4gram_ratio": round(unique_4gram_ratio, 4),
+        "rep4_ratio": round(1.0 - unique_4gram_ratio, 4),
+        "zlib_compression_ratio": round(zlib_compression_ratio, 4),
+    }
 
 
 def load_hf_tokenizer(model_id: str, trust_remote_code: bool = True) -> Any:
@@ -184,8 +294,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--c4-val", type=Path, default=None)
     p.add_argument("--c4-test", type=Path, default=None)
     p.add_argument("--eval-windows", type=int, default=64)
+    p.add_argument("--eval-batch-size", type=int, default=None,
+                   help="Batch size for evaluate_windows() (default: 8 on CUDA, 1 on CPU).")
     p.add_argument("--auto-download-wiki-val", action=argparse.BooleanOptionalAction, default=True,
                    help="If --wiki-valid is omitted on online runs, download WikiText-2 validation split.")
+    p.add_argument("--enable-thinking", choices=("auto", "true", "false"), default="auto",
+                   help="Preserve native <think> formatting in chat templates ('auto' enables for reasoning models).")
 
     # Architecture / ConversionSpec
     p.add_argument("--num-coarse-layers", type=int, default=0,
@@ -284,6 +398,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--muon-lr", type=float, default=0.015)
     p.add_argument("--muon-lora-lr", type=float, default=0.001,
                    help="Muon LR for encoder LoRA adapters (0 keeps LoRA on AdamW; lora_dec_mid always stays on AdamW).")
+    p.add_argument("--muon-scaling", choices=("spectral_mup", "moonlight"), default="spectral_mup",
+                   help="Muon matrix step scaling ('spectral_mup' uses sqrt(d_out/d_in) with LoRA 1/(alpha/r) invariance).")
+    p.add_argument("--muon-loraplus-ratio", type=float, default=4.0,
+                   help="LoRA+ B/A step multiplier for Muon LoRA adapters under spectral_mup scaling.")
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--muon-ns-steps", type=int, default=5)
     p.add_argument("--muon-wd", type=float, default=0.01)
@@ -298,7 +416,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--jsd-beta", type=float, default=0.25)
     p.add_argument("--jsd-beta-start", type=float, default=0.5)
     p.add_argument("--kl-difficulty-weight", action="store_true")
+    p.add_argument("--web-kd-temp", type=float, default=1.0,
+                   help="KD temperature for web/pretraining rows in dual-mode distillation (e.g. 1.5 for RL teachers).")
+    p.add_argument("--web-ce-weight", type=float, default=1.0,
+                   help="CE loss weight for web/pretraining rows in dual-mode distillation.")
+    p.add_argument("--web-kl-weight", type=float, default=1.0,
+                   help="KD loss weight for web/pretraining rows in dual-mode distillation.")
+    p.add_argument("--selfgen-kd-temp", type=float, default=1.0,
+                   help="KD temperature for teacher self-generated <think>/prose rows in dual-mode distillation.")
+    p.add_argument("--selfgen-ce-weight", type=float, default=1.0,
+                   help="CE loss weight for teacher self-generated <think>/prose rows (e.g. 0.1).")
+    p.add_argument("--selfgen-kl-weight", type=float, default=1.0,
+                   help="KD loss weight for teacher self-generated <think>/prose rows (e.g. 1.0).")
+    p.add_argument("--selfgen-corpus-file", type=Path, default=None,
+                   help="Optional int32 memmap file of teacher self-gen <think> rows to mix during online training.")
+    p.add_argument("--selfgen-mix-frac", type=float, default=0.0,
+                   help="Fraction of online training batches drawn from --selfgen-corpus-file (0..1).")
     p.add_argument("--p2b-swa-snapshots", type=int, default=0)
+    p.add_argument("--swa-device", choices=("cpu", "gpu"), default="cpu",
+                   help="Storage device for CooldownAverage ('gpu' uses fast on-GPU _foreach_lerp_ without CPU stalls).")
     a = p.parse_args(argv)
     if a.eval_only_gc is None and a.device != "auto":
         a.eval_only_gc = a.device.startswith("cuda")
@@ -323,6 +459,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("Expected nonnegative snapshot count and positive tap dimension")
     if a.muon_lr <= 0 or a.muon_lora_lr < 0 or a.muon_wd < 0 or a.muon_ns_steps < 1 or not 0 <= a.muon_momentum < 1:
         p.error("Invalid Muon hyperparameters")
+    if not (math.isfinite(a.muon_loraplus_ratio) and a.muon_loraplus_ratio > 0):
+        p.error("--muon-loraplus-ratio must be finite and > 0")
+    if a.eval_batch_size is not None and a.eval_batch_size <= 0:
+        p.error("--eval-batch-size must be > 0")
+    for temp_flag in ("web_kd_temp", "selfgen_kd_temp"):
+        val = getattr(a, temp_flag)
+        if not (math.isfinite(val) and val > 0):
+            p.error(f"--{temp_flag.replace('_', '-')} must be finite and > 0")
+    for w_flag in ("web_ce_weight", "web_kl_weight", "selfgen_ce_weight", "selfgen_kl_weight"):
+        val = getattr(a, w_flag)
+        if not (math.isfinite(val) and val >= 0):
+            p.error(f"--{w_flag.replace('_', '-')} must be finite and >= 0")
+    if not (math.isfinite(a.selfgen_mix_frac) and 0.0 <= a.selfgen_mix_frac <= 1.0):
+        p.error("--selfgen-mix-frac must lie in [0, 1]")
     wsd = a.curriculum_mode == "wsd_12_48_40"
     online = a.teacher_cache_dir is None
     defaults = dict(
@@ -482,7 +632,9 @@ def iter_web_docs(include_wikitext2: bool, wiki_train_path: Path | None) -> Iter
             yield "fineweb_edu", txt
 
 
-def iter_chat_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[str, str]]:
+def iter_chat_docs(
+    cache_dir: Path, tok: Any | None = None, enable_thinking: bool = True
+) -> Iterator[tuple[str, str]]:
     items: Any = None
     try:
         items = _try_load_hf_dataset("yahma/alpaca-cleaned", split="train", streaming=True)
@@ -499,7 +651,9 @@ def iter_chat_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[st
         if not instr or not out:
             continue
         user_msg = f"{instr}\n\n{inp}" if inp else instr
-        yield "alpaca_chatml", format_chat_turn(tok, user_msg, out, with_system=(idx % 2 == 0))
+        yield "alpaca_chatml", format_chat_turn(
+            tok, user_msg, out, with_system=(idx % 2 == 0), enable_thinking=enable_thinking
+        )
         idx += 1
 
     # Fallback open chat streams for large (>60M token) corpora once alpaca-cleaned (~10M tok) finishes.
@@ -525,7 +679,9 @@ def iter_chat_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[st
                     asst_msg = content
                     break
             if user_msg and asst_msg:
-                yield "ultrachat_chatml", format_chat_turn(tok, user_msg, asst_msg, with_system=(idx % 2 == 0))
+                yield "ultrachat_chatml", format_chat_turn(
+                    tok, user_msg, asst_msg, with_system=(idx % 2 == 0), enable_thinking=enable_thinking
+                )
                 idx += 1
 
     try:
@@ -550,11 +706,15 @@ def iter_chat_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[st
                     asst_msg = val
                     break
             if user_msg and asst_msg:
-                yield "slimorca_chatml", format_chat_turn(tok, user_msg, asst_msg, with_system=(idx % 2 == 0))
+                yield "slimorca_chatml", format_chat_turn(
+                    tok, user_msg, asst_msg, with_system=(idx % 2 == 0), enable_thinking=enable_thinking
+                )
                 idx += 1
 
 
-def iter_code_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[str, str]]:
+def iter_code_docs(
+    cache_dir: Path, tok: Any | None = None, enable_thinking: bool = True
+) -> Iterator[tuple[str, str]]:
     sources = (
         ("evol_code", "nickrosh/Evol-Instruct-Code-80k-v1"),
         ("code_alpaca", "sahil2801/CodeAlpaca-20k"),
@@ -581,7 +741,9 @@ def iter_code_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[st
             user_msg = f"{instr}\n\n{inp}" if inp else instr
             yielded_any = True
             if idx % 2 == 0:
-                yield f"{key}_chatml", format_chat_turn(tok, user_msg, out, with_system=(idx % 4 == 0))
+                yield f"{key}_chatml", format_chat_turn(
+                    tok, user_msg, out, with_system=(idx % 4 == 0), enable_thinking=enable_thinking
+                )
             else:
                 yield f"{key}_raw", f"{user_msg}\n\n{out}"
         if yielded_any:
@@ -589,7 +751,9 @@ def iter_code_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[st
             continue
 
 
-def iter_clean_math_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[str, str]]:
+def iter_clean_math_docs(
+    cache_dir: Path, tok: Any | None = None, enable_thinking: bool = True
+) -> Iterator[tuple[str, str]]:
     items: Any = None
     try:
         items = _try_load_hf_dataset("meta-math/MetaMathQA", split="train", streaming=True)
@@ -608,7 +772,9 @@ def iter_clean_math_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tu
         if not query or not response:
             continue
         if idx % 2 == 0:
-            yield "metamath_ansaug_chatml", format_chat_turn(tok, query, response, with_system=(idx % 4 == 0))
+            yield "metamath_ansaug_chatml", format_chat_turn(
+                tok, query, response, with_system=(idx % 4 == 0), enable_thinking=enable_thinking
+            )
         else:
             yield "metamath_ansaug_raw", f"{query}\n\n{response}"
         idx += 1
@@ -738,6 +904,7 @@ def build_or_reuse_colab_corpus(
     include_wikitext2: bool,
     wiki_train_path: Path | None,
     heldout_paths: list[Path | None],
+    enable_thinking: bool = True,
 ) -> Path:
     """Build or reuse `corpus_dir/train_{row_len}.int32` with strict 512-token disjointness."""
     corpus_dir.mkdir(parents=True, exist_ok=True)
@@ -779,6 +946,7 @@ def build_or_reuse_colab_corpus(
         "heldout_512_count": len(heldout_hashes),
         "heldout_512_digest": heldout_digest,
         "clean_math_types": sorted(CLEAN_MATH_TYPES),
+        "enable_thinking": bool(enable_thinking),
     }
 
     if out_file.exists() and meta_file.exists():
@@ -812,9 +980,9 @@ def build_or_reuse_colab_corpus(
 
     domain_iters = {
         "web": lambda: iter_web_docs(include_wikitext2, wiki_train_path),
-        "chat": lambda: iter_chat_docs(raw_cache, tok=tok),
-        "code": lambda: iter_code_docs(raw_cache, tok=tok),
-        "math": lambda: iter_clean_math_docs(raw_cache, tok=tok),
+        "chat": lambda: iter_chat_docs(raw_cache, tok=tok, enable_thinking=enable_thinking),
+        "code": lambda: iter_code_docs(raw_cache, tok=tok, enable_thinking=enable_thinking),
+        "math": lambda: iter_clean_math_docs(raw_cache, tok=tok, enable_thinking=enable_thinking),
     }
 
     with tempfile.TemporaryDirectory(prefix=".build_corpus_", dir=corpus_dir) as tmpdir:
@@ -1319,9 +1487,9 @@ def export_merged_bf16_state_dict(
             if mod.base.bias is not None:
                 out[name + ".bias"] = mod.base.bias.detach().to(device="cpu", dtype=torch.bfloat16)
         elif isinstance(mod, FrozenFP8Linear):
-            static_buffers.update((name + ".weight_fp8", name + ".scale"))
+            static_buffers.update((name + ".weight_fp8", name + ".scale", name + ".weight_fp8_t"))
             if name.removesuffix(".base") not in merged:
-                out[name + ".weight"] = mod.weight.to(device="cpu", dtype=torch.bfloat16)
+                out[name + ".weight"] = mod.master_weight(device=torch.device("cpu"), dtype=torch.bfloat16)
 
     for name, tensor in m.state_dict().items():
         if name.endswith("_extra_state") or name in static_buffers:
@@ -1372,10 +1540,32 @@ def _bf16_master(name, param):
             and name.endswith(".weight") and "adapter" not in name)
 
 
+def _group_lr_telemetry(opt: torch.optim.Optimizer) -> dict[str, float]:
+    """Build collision-free group LR telemetry (distinct `<group>_muon` keys for Muon groups)."""
+    out: dict[str, float] = {}
+    for g in opt.param_groups:
+        key = f"{g['name']}_muon" if g.get("muon") else str(g["name"])
+        out[key] = float(g["lr"])
+    return out
+
+
 def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.Optimizer, list[nn.Parameter]]:
     """Build AdamW with separate groups: bridges, decoder, encoder, lora."""
-    grouped: dict[tuple[str, float, bool], list[nn.Parameter]] = defaultdict(list)
+    grouped: dict[tuple[str, float, bool, float, float], list[nn.Parameter]] = defaultdict(list)
     backbone_params: list[nn.Parameter] = []
+
+    lora_param_meta: dict[int, tuple[float, str]] = {}
+    for mod in m.modules():
+        if isinstance(mod, LoRALinear):
+            lora_param_meta[id(mod.lora_a)] = (float(mod.scaling), "a")
+            lora_param_meta[id(mod.lora_b)] = (float(mod.scaling), "b")
+        elif isinstance(mod, PackedLoRA):
+            for ad in mod.adapters:
+                lora_param_meta[id(ad.lora_a)] = (float(ad.scaling), "a")
+                lora_param_meta[id(ad.lora_b)] = (float(ad.scaling), "b")
+
+    loraplus_ratio = float(getattr(a, "muon_loraplus_ratio", 4.0))
+    muon_scaling = str(getattr(a, "muon_scaling", "spectral_mup"))
 
     wsd = getattr(a, "curriculum_mode", None) == "wsd_12_48_40"
     for name, p in m.named_parameters():
@@ -1412,7 +1602,15 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
             and name.endswith((".lora_a", ".lora_b"))
         )
         muon = getattr(a, "optimizer_mode", "adamw") == "hybrid_muon" and (is_bridge_2d or is_enc_lora_2d)
-        grouped[(group, wd, muon)].append(p)
+        lora_scale_inv = 1.0
+        loraplus_mult = 1.0
+        if muon and is_enc_lora_2d and id(p) in lora_param_meta:
+            scaling, role = lora_param_meta[id(p)]
+            if scaling > 0.0:
+                lora_scale_inv = 1.0 / scaling
+            if role == "b":
+                loraplus_mult = loraplus_ratio
+        grouped[(group, wd, muon, lora_scale_inv, loraplus_mult)].append(p)
 
     lr_map = {
         "bridges": a.lr_bridges,
@@ -1427,11 +1625,22 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
     }
     param_groups = []
     muon_groups = []
-    for (gname, wd, muon), params in grouped.items():
+    for (gname, wd, muon, lora_scale_inv, loraplus_mult), params in grouped.items():
         if muon:
             muon_peak = float(getattr(a, "muon_lora_lr", 0.001)) if gname in ("lora", "lora_enc") else a.muon_lr
-            muon_groups.append(dict(name=gname, params=params, peak=muon_peak, lr=muon_peak,
-                                    weight_decay=a.muon_wd, muon=True))
+            muon_groups.append(
+                dict(
+                    name=gname,
+                    params=params,
+                    peak=muon_peak,
+                    lr=muon_peak,
+                    weight_decay=a.muon_wd,
+                    muon=True,
+                    scaling_mode=muon_scaling,
+                    lora_scale_inv=lora_scale_inv,
+                    loraplus_mult=loraplus_mult,
+                )
+            )
             continue
         peak = lr_map[gname]
         param_groups.append(
@@ -1457,7 +1666,7 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
         use_fused = m.lm_head.weight.is_cuda
         opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
     if muon_groups:
-        opt = HybridMuon(opt, muon_groups, a.muon_momentum, a.muon_ns_steps)
+        opt = HybridMuon(opt, muon_groups, a.muon_momentum, a.muon_ns_steps, scaling_mode=muon_scaling)
     return opt, backbone_params
 
 
@@ -1603,8 +1812,13 @@ class WSDCurriculum:
             else:
                 ramp = 0.03 if name == "decoder_iface" else a.warmup_frac
                 factor = min(1.0, (step - self.p1b + 1) / max(1, round(n * ramp)))
-            lrs[name] = group["peak"] * factor
-            _set_group_lr(group, lrs[name])
+            lr_val = group["peak"] * factor
+            if group.get("muon"):
+                lrs[f"{name}_muon"] = lr_val
+                lrs.setdefault(name, lr_val)
+            else:
+                lrs[name] = lr_val
+            _set_group_lr(group, lr_val)
         self.phase = phase
         return lrs
 
@@ -1924,6 +2138,192 @@ class TapAlignment:
             return loss
 
 
+def _split_dual_mode_kd_cached(
+    hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    x: torch.Tensor,
+    cb: CachedTeacherBatch,
+    *,
+    use_cce: bool,
+    tile_size: int,
+    loss_opts: dict[str, Any],
+    web_ce_weight: float,
+    web_kl_weight: float,
+    web_kd_temp: float,
+    selfgen_ce_weight: float,
+    selfgen_kl_weight: float,
+    selfgen_kd_temp: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute cached bucket KD with optional web vs teacher self-gen dual-mode loss weights."""
+    assert cb.topk_ids is not None and cb.topk_logprobs is not None and cb.log_tail is not None
+    bsz = x.size(0)
+    is_sg = cb.is_selfgen
+    differs = (
+        web_ce_weight != selfgen_ce_weight
+        or web_kl_weight != selfgen_kl_weight
+        or web_kd_temp != selfgen_kd_temp
+    )
+    if is_sg is None or not differs or bsz == 0:
+        kd_temp = float(cb.temperature) if cb.temperature is not None else float(web_kd_temp)
+        return tiled_linear_ce_bucket_kd(
+            hidden[:, 1:].flatten(0, 1),
+            lm_head_weight,
+            x[:, 1:].reshape(-1),
+            topk_ids=cb.topk_ids.flatten(0, 1),
+            topk_logprobs=cb.topk_logprobs.flatten(0, 1),
+            log_tail=cb.log_tail.flatten(0, 1),
+            use_cce=use_cce,
+            ce_weight=web_ce_weight,
+            kl_weight=web_kl_weight,
+            temperature=kd_temp,
+            **loss_opts,
+            tile_size=tile_size,
+        )
+
+    sg_mask = is_sg.to(device=x.device, dtype=torch.bool)
+    n_sg = int(sg_mask.sum().item())
+    n_web = bsz - n_sg
+    if n_sg == 0 or n_web == 0:
+        use_sg = n_sg == bsz
+        ce_w = selfgen_ce_weight if use_sg else web_ce_weight
+        kl_w = selfgen_kl_weight if use_sg else web_kl_weight
+        kd_temp = float(cb.temperature) if cb.temperature is not None else float(selfgen_kd_temp if use_sg else web_kd_temp)
+        return tiled_linear_ce_bucket_kd(
+            hidden[:, 1:].flatten(0, 1),
+            lm_head_weight,
+            x[:, 1:].reshape(-1),
+            topk_ids=cb.topk_ids.flatten(0, 1),
+            topk_logprobs=cb.topk_logprobs.flatten(0, 1),
+            log_tail=cb.log_tail.flatten(0, 1),
+            use_cce=use_cce,
+            ce_weight=ce_w,
+            kl_weight=kl_w,
+            temperature=kd_temp,
+            **loss_opts,
+            tile_size=tile_size,
+        )
+
+    comb_total = torch.zeros((), device=x.device, dtype=torch.float32)
+    ce_total = torch.zeros((), device=x.device, dtype=torch.float32)
+    kl_total = torch.zeros((), device=x.device, dtype=torch.float32)
+    for mask, ce_w, kl_w, fallback_temp in (
+        (~sg_mask, web_ce_weight, web_kl_weight, web_kd_temp),
+        (sg_mask, selfgen_ce_weight, selfgen_kl_weight, selfgen_kd_temp),
+    ):
+        frac = float(mask.sum().item()) / float(bsz)
+        kd_temp = float(cb.temperature) if cb.temperature is not None else float(fallback_temp)
+        c_sub, ce_sub, kl_sub = tiled_linear_ce_bucket_kd(
+            hidden[mask, 1:].flatten(0, 1),
+            lm_head_weight,
+            x[mask, 1:].reshape(-1),
+            topk_ids=cb.topk_ids[mask].flatten(0, 1),
+            topk_logprobs=cb.topk_logprobs[mask].flatten(0, 1),
+            log_tail=cb.log_tail[mask].flatten(0, 1),
+            use_cce=use_cce,
+            ce_weight=ce_w,
+            kl_weight=kl_w,
+            temperature=kd_temp,
+            **loss_opts,
+            tile_size=tile_size,
+        )
+        comb_total = comb_total + c_sub * frac
+        ce_total = ce_total + ce_sub.float() * frac
+        kl_total = kl_total + kl_sub.float() * frac
+    return comb_total, ce_total, kl_total
+
+
+def _split_dual_mode_kd_online(
+    hidden: torch.Tensor,
+    target_h: torch.Tensor,
+    m_lm_head: torch.Tensor,
+    t_lm_head: torch.Tensor,
+    x: torch.Tensor,
+    is_selfgen: torch.Tensor | None,
+    *,
+    loss_mode: str,
+    topk_kl: int,
+    use_cce: bool,
+    tile_size: int,
+    shared_head: bool,
+    compile_t1: bool,
+    loss_opts: dict[str, Any],
+    web_ce_weight: float,
+    web_kl_weight: float,
+    web_kd_temp: float,
+    selfgen_ce_weight: float,
+    selfgen_kl_weight: float,
+    selfgen_kd_temp: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute online KD with optional web (e.g. T=1.5) vs teacher self-gen (e.g. T=1.0) split."""
+    def _eval_subset(h_sub: torch.Tensor, th_sub: torch.Tensor, x_sub: torch.Tensor, ce_w: float, kl_w: float, temp: float):
+        s_flat = h_sub[:, 1:].flatten(0, 1)
+        th_flat = th_sub[:, :-1].flatten(0, 1)
+        tgt_flat = x_sub[:, 1:].reshape(-1)
+        if loss_mode == "topk_bucket_kl":
+            tk_ids, tk_lp, l_tail = _online_teacher_topk_and_tail(
+                th_flat, t_lm_head, top_k=topk_kl, tile_size=tile_size, temperature=temp
+            )
+            return tiled_linear_ce_bucket_kd(
+                s_flat,
+                m_lm_head,
+                tgt_flat,
+                topk_ids=tk_ids,
+                topk_logprobs=tk_lp,
+                log_tail=l_tail,
+                **loss_opts,
+                use_cce=use_cce,
+                ce_weight=ce_w,
+                kl_weight=kl_w,
+                temperature=temp,
+                tile_size=tile_size,
+            )
+        return tiled_linear_dense_ce_kd(
+            s_flat,
+            m_lm_head,
+            tgt_flat,
+            teacher_hiddens=th_flat,
+            **loss_opts,
+            teacher_lm_head_weight=t_lm_head,
+            ce_weight=ce_w,
+            kl_weight=kl_w,
+            temperature=temp,
+            tile_size=tile_size,
+            shared_head=shared_head,
+            compile_t1=compile_t1,
+        )
+
+    bsz = x.size(0)
+    differs = (
+        web_ce_weight != selfgen_ce_weight
+        or web_kl_weight != selfgen_kl_weight
+        or web_kd_temp != selfgen_kd_temp
+    )
+    if is_selfgen is None or not differs or bsz == 0:
+        return _eval_subset(hidden, target_h, x, web_ce_weight, web_kl_weight, web_kd_temp)
+
+    sg_mask = is_selfgen.to(device=x.device, dtype=torch.bool)
+    n_sg = int(sg_mask.sum().item())
+    n_web = bsz - n_sg
+    if n_sg == 0:
+        return _eval_subset(hidden, target_h, x, web_ce_weight, web_kl_weight, web_kd_temp)
+    if n_web == 0:
+        return _eval_subset(hidden, target_h, x, selfgen_ce_weight, selfgen_kl_weight, selfgen_kd_temp)
+
+    comb_total = torch.zeros((), device=x.device, dtype=torch.float32)
+    ce_total = torch.zeros((), device=x.device, dtype=torch.float32)
+    kl_total = torch.zeros((), device=x.device, dtype=torch.float32)
+    for mask, ce_w, kl_w, temp in (
+        (~sg_mask, web_ce_weight, web_kl_weight, web_kd_temp),
+        (sg_mask, selfgen_ce_weight, selfgen_kl_weight, selfgen_kd_temp),
+    ):
+        frac = float(mask.sum().item()) / float(bsz)
+        c_sub, ce_sub, kl_sub = _eval_subset(hidden[mask], target_h[mask], x[mask], ce_w, kl_w, temp)
+        comb_total = comb_total + c_sub * frac
+        ce_total = ce_total + ce_sub.float() * frac
+        kl_total = kl_total + kl_sub.float() * frac
+    return comb_total, ce_total, kl_total
+
+
 def train_step(
     m: RecGenModel,
     teacher: nn.Module | None,
@@ -1951,6 +2351,13 @@ def train_step(
     kd_divergence="forward_kl",
     jsd_beta=0.25,
     kl_difficulty_weight=False,
+    web_kd_temp: float = 1.0,
+    web_ce_weight: float = 1.0,
+    web_kl_weight: float = 1.0,
+    selfgen_kd_temp: float = 1.0,
+    selfgen_ce_weight: float = 1.0,
+    selfgen_kl_weight: float = 1.0,
+    gold_is_selfgen: list[torch.Tensor | None] | None = None,
 ) -> dict[str, Any]:
     """Run one optimizer step with gradient accumulation, optional offline teacher cache, and on-policy KL."""
     opt.zero_grad(set_to_none=True)
@@ -2004,26 +2411,22 @@ def train_step(
                 taps = [] if tap_layers else None
                 hidden, top, mtp_loss = student_forward_packed(m, x, frozen_encoder=phase == "p1b",
                                                                tap_outputs=taps)
-                s = hidden[:, 1:].flatten(0, 1)
                 if cb.topk_ids is None or cb.topk_logprobs is None or cb.log_tail is None:
                     raise ValueError("Cached KD needs top-K arrays")
-                tk_ids = cb.topk_ids.flatten(0, 1)
-                tk_lp = cb.topk_logprobs.flatten(0, 1)
-                l_tail = cb.log_tail.flatten(0, 1)
-                kd_temp = float(cb.temperature) if cb.temperature is not None else 1.0
-                comb, ce, kl = tiled_linear_ce_bucket_kd(
-                    s,
+                comb, ce, kl = _split_dual_mode_kd_cached(
+                    hidden,
                     m.lm_head.weight,
-                    x[:, 1:].reshape(-1),
-                    topk_ids=tk_ids,
-                    topk_logprobs=tk_lp,
-                    log_tail=l_tail,
+                    x,
+                    cb,
                     use_cce=use_cce,
-                    ce_weight=1.0,
-                    kl_weight=1.0,
-                    temperature=kd_temp,
-                    **loss_options(x),
                     tile_size=tile_size,
+                    loss_opts=loss_options(x),
+                    web_ce_weight=web_ce_weight,
+                    web_kl_weight=web_kl_weight,
+                    web_kd_temp=web_kd_temp,
+                    selfgen_ce_weight=selfgen_ce_weight,
+                    selfgen_kl_weight=selfgen_kl_weight,
+                    selfgen_kd_temp=selfgen_kd_temp,
                 )
                 hid = torch.zeros((), device=device, dtype=torch.float32)
                 if tap_layers:
@@ -2052,7 +2455,7 @@ def train_step(
             bnd_acc = bnd_acc + bnd.detach().float() / float(n_accum)
     else:
         assert teacher is not None, "Online training requires a teacher module when cached_batches is None."
-        for x in gold_batches:
+        for b_idx, x in enumerate(gold_batches):
             with autocast_ctx(x, amp_dtype), _fp8_context(m):
                 target, boundary = teacher_targets(teacher, x, layer, tap_layers)
                 taps = [] if tap_layers else None
@@ -2061,37 +2464,28 @@ def train_step(
 
                 s = hidden[:, 1:].flatten(0, 1)
                 th = target[:, :-1].flatten(0, 1)
-                if loss_mode == "topk_bucket_kl":
-                    tk_ids, tk_lp, l_tail = _online_teacher_topk_and_tail(
-                        th, teacher.lm_head.weight, top_k=topk_kl, tile_size=tile_size, temperature=1.0
-                    )
-                    dense, ce, kl = tiled_linear_ce_bucket_kd(
-                        s,
-                        m.lm_head.weight,
-                        x[:, 1:].reshape(-1),
-                        topk_ids=tk_ids,
-                        topk_logprobs=tk_lp,
-                        log_tail=l_tail,
-                        **loss_options(x),
-                        use_cce=use_cce,
-                        ce_weight=1.0,
-                        kl_weight=1.0,
-                        temperature=1.0,
-                        tile_size=tile_size,
-                    )
-                else:
-                    dense, ce, kl = tiled_linear_dense_ce_kd(
-                        s,
-                        m.lm_head.weight,
-                        x[:, 1:].reshape(-1),
-                        teacher_hiddens=th,
-                        **loss_options(x),
-                        teacher_lm_head_weight=teacher.lm_head.weight,
-                        kl_weight=1.0,
-                        tile_size=tile_size,
-                        shared_head=shared_head,
-                        compile_t1=compile_t1,
-                    )
+                sg_flags = gold_is_selfgen[b_idx] if (gold_is_selfgen is not None and b_idx < len(gold_is_selfgen)) else None
+                dense, ce, kl = _split_dual_mode_kd_online(
+                    hidden,
+                    target,
+                    m.lm_head.weight,
+                    teacher.lm_head.weight,
+                    x,
+                    sg_flags,
+                    loss_mode=loss_mode,
+                    topk_kl=topk_kl,
+                    use_cce=use_cce,
+                    tile_size=tile_size,
+                    shared_head=shared_head,
+                    compile_t1=compile_t1,
+                    loss_opts=loss_options(x),
+                    web_ce_weight=web_ce_weight,
+                    web_kl_weight=web_kl_weight,
+                    web_kd_temp=web_kd_temp,
+                    selfgen_ce_weight=selfgen_ce_weight,
+                    selfgen_kl_weight=selfgen_kl_weight,
+                    selfgen_kd_temp=selfgen_kd_temp,
+                )
                 hid = cosine_distance_loss(s, th)
                 if phase == "p1b":
                     bnd = bnd_acc.new_zeros(())
@@ -2261,12 +2655,14 @@ def evaluate_windows(
     log_samples: bool = True,
     amp_dtype: torch.dtype = torch.bfloat16,
     prepend_bos: bool = False,
+    eval_batch_size: int | None = None,
 ) -> tuple[dict[str, float | None], float]:
     switch = m.training and _has_eval_mode_effect(m)
     if switch:
         m.eval()
     stats: dict[str, float | None] = {"val_wt2_ppl": None, "val_c4_ppl": None}
     means: list[float] = []
+    eff_bsz = (8 if device.type == "cuda" else 1) if eval_batch_size is None else max(1, int(eval_batch_size))
     try:
         ctx = torch.autocast("cuda", dtype=amp_dtype) if device.type == "cuda" else nullcontext()
         with ctx:
@@ -2275,17 +2671,40 @@ def evaluate_windows(
                 warmup = 32 if seq_len >= 64 else 4
                 scored_per_offset = (seq_len - warmup) // 4
                 sums = torch.zeros(4, device=device, dtype=torch.float64)
-                for row in data:
-                    x = torch.tensor(np.array(row, copy=True), device=device, dtype=torch.long).unsqueeze(0)
-                    if prepend_bos:
-                        x = prepend_bos_tokens(x, getattr(tok, "bos_token_id", None))
-                    h, _, _ = student_forward_packed(m, x)
-                    losses = []
-                    for i in range(warmup, seq_len, tile_size):
-                        end = min(i + tile_size, seq_len)
-                        z = m.lm_head(h[0, i:end]).float()
-                        losses.append(F.cross_entropy(z, x[0, i:end], reduction="none"))
-                    sums += torch.cat(losses).view(-1, 4).sum(0)
+                n_rows = len(data)
+                cur_bsz = eff_bsz
+                start = 0
+                while start < n_rows:
+                    end_row = min(start + cur_bsz, n_rows)
+                    try:
+                        x = torch.tensor(
+                            np.array(data[start:end_row], copy=True),
+                            device=device,
+                            dtype=torch.long,
+                        )
+                        if prepend_bos:
+                            x = prepend_bos_tokens(x, getattr(tok, "bos_token_id", None))
+                        h, _, _ = student_forward_packed(m, x)
+                        h_scored = h[:, warmup:seq_len]
+                        t_scored = x[:, warmup:seq_len]
+                        bsz_cur, s_len = t_scored.shape
+                        flat_h = h_scored.reshape(bsz_cur * s_len, -1)
+                        flat_t = t_scored.reshape(bsz_cur * s_len)
+                        losses = []
+                        step_tok = max(1, int(tile_size))
+                        for i in range(0, bsz_cur * s_len, step_tok):
+                            end = min(i + step_tok, bsz_cur * s_len)
+                            z = m.lm_head(flat_h[i:end]).float()
+                            losses.append(F.cross_entropy(z, flat_t[i:end], reduction="none"))
+                        batch_losses = torch.cat(losses).view(bsz_cur, s_len)
+                        sums += batch_losses.double().view(bsz_cur, -1, 4).sum(dim=(0, 1))
+                        start = end_row
+                    except torch.OutOfMemoryError:
+                        if cur_bsz <= 1:
+                            raise
+                        if device.type == "cuda":
+                            torch.cuda.empty_cache()
+                        cur_bsz = 1
                 nll = sums / float(len(data) * scored_per_offset)
                 mean_nll = float(nll.mean().item())
                 means.append(mean_nll)
@@ -2294,6 +2713,7 @@ def evaluate_windows(
                     stats[f"val_{name}_off{idx_off}_ppl"] = math.exp(min(val_off, 50.0))
 
             if log_samples and tok is not None:
+                loop_reports: list[dict[str, Any]] = []
                 for prompt in PROMPTS:
                     try:
                         enc = tok(prompt, return_tensors="pt", add_special_tokens=False)
@@ -2309,8 +2729,27 @@ def evaluate_windows(
                         temperature=0.0,
                         eos_token_id=tok.eos_token_id,
                     )
-                    sample = tok.decode(ids[0, x.shape[1] :], skip_special_tokens=True)
-                    append_jsonl(output_dir / "samples.jsonl", dict(step=step, prompt=prompt, continuation=sample))
+                    gen_ids = ids[0, x.shape[1] :].tolist()
+                    sample = tok.decode(gen_ids, skip_special_tokens=True)
+                    loop_info = detect_repetition_loop(sample, token_ids=gen_ids)
+                    loop_reports.append(loop_info)
+                    append_jsonl(
+                        output_dir / "samples.jsonl",
+                        dict(step=step, prompt=prompt, continuation=sample, **loop_info),
+                    )
+                if loop_reports:
+                    n_samples = float(len(loop_reports))
+                    loop_count = sum(1 for r in loop_reports if r["looped"])
+                    ngram6_count = sum(1 for r in loop_reports if r["looped_6gram_3x"])
+                    stats["sample_loop_count"] = float(loop_count)
+                    stats["sample_loop_rate"] = round(loop_count / n_samples, 4)
+                    stats["sample_6gram_3x_count"] = float(ngram6_count)
+                    stats["sample_mean_rep4_ratio"] = round(
+                        sum(float(r["rep4_ratio"]) for r in loop_reports) / n_samples, 4
+                    )
+                    stats["sample_mean_zlib_ratio"] = round(
+                        sum(float(r["zlib_compression_ratio"]) for r in loop_reports) / n_samples, 4
+                    )
     finally:
         if switch:
             m.train(True)
@@ -2344,20 +2783,45 @@ def resolve_stage_schedule(
 
 
 class CooldownAverage:
-    """Keep only trainable weights in a running CPU FP32 mean."""
+    """Keep trainable weights in a running mean on CPU (FP32) or on-device (fast _foreach_lerp_)."""
 
-    def __init__(self):
+    def __init__(self, device: str = "cpu"):
+        if device not in ("cpu", "gpu"):
+            raise ValueError(f"Expected swa_device in ('cpu', 'gpu'), got {device!r}")
+        self.device = device
         self.count = 0
-        self.mean = {}
+        self.mean: dict[str, torch.Tensor] = {}
 
     @torch.no_grad()
     def update(self, model):
         self.count += 1
+        alpha = 1.0 / self.count
+        if self.device == "gpu":
+            buckets: dict[tuple[torch.device, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]] = defaultdict(
+                lambda: ([], [])
+            )
+            for name, p in model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                cur = p.detach()
+                if name in self.mean:
+                    m_t = self.mean[name]
+                    if m_t.device == cur.device and m_t.dtype == cur.dtype:
+                        buckets[(m_t.device, m_t.dtype)][0].append(m_t)
+                        buckets[(m_t.device, m_t.dtype)][1].append(cur)
+                    else:
+                        m_t.lerp_(cur.to(device=m_t.device, dtype=m_t.dtype), alpha)
+                else:
+                    self.mean[name] = cur.clone()
+            for means, curs in buckets.values():
+                torch._foreach_lerp_(means, curs, alpha)
+            return
+
         for name, p in model.named_parameters():
             if p.requires_grad:
                 current = p.detach().to(device="cpu", dtype=torch.float32, copy=True)
                 if name in self.mean:
-                    self.mean[name].lerp_(current, 1 / self.count)
+                    self.mean[name].lerp_(current, alpha)
                 else:
                     self.mean[name] = current
 
@@ -2365,9 +2829,14 @@ class CooldownAverage:
     def swap(self, model):
         for name, p in model.named_parameters():
             if name in self.mean:
-                current = p.detach().to(device="cpu", copy=True)
-                p.copy_(self.mean[name])
-                self.mean[name] = current
+                if self.device == "gpu":
+                    current = p.detach().clone()
+                    p.copy_(self.mean[name])
+                    self.mean[name] = current
+                else:
+                    current = p.detach().to(device="cpu", copy=True)
+                    p.copy_(self.mean[name])
+                    self.mean[name] = current
 
 
 def _loss_schedule(a, wsd, step):
@@ -2417,7 +2886,19 @@ class _TrainingResources:
                 gc.enable()
 
 
-def run_training(m, teacher, boundary_layer, stream, prompt_stream, tok, datasets, a, device, cache_iter=None):
+def run_training(
+    m,
+    teacher,
+    boundary_layer,
+    stream,
+    prompt_stream,
+    tok,
+    datasets,
+    a,
+    device,
+    cache_iter=None,
+    selfgen_stream=None,
+):
     if cache_iter is not None:
         meta = cache_iter.meta
         if bool(meta.get("prepend_bos", False)) != a.prepend_bos or (
@@ -2425,8 +2906,20 @@ def run_training(m, teacher, boundary_layer, stream, prompt_stream, tok, dataset
         ):
             raise ValueError("Cache BOS settings must match --prepend-bos and tokenizer")
     with _TrainingResources(cache_iter, device, a.eval_only_gc) as resources:
-        return _run_training(m, teacher, boundary_layer, stream, prompt_stream, tok, datasets,
-                             a, device, cache_iter, resources)
+        return _run_training(
+            m,
+            teacher,
+            boundary_layer,
+            stream,
+            prompt_stream,
+            tok,
+            datasets,
+            a,
+            device,
+            cache_iter,
+            resources,
+            selfgen_stream=selfgen_stream,
+        )
 
 
 def _run_training(
@@ -2441,6 +2934,7 @@ def _run_training(
     device: torch.device,
     cache_iter: CachedTeacherBatchIterator | None,
     resources: _TrainingResources,
+    selfgen_stream: FlexStream | None = None,
 ) -> dict[str, Any]:
     start = time.monotonic()
     a.output_dir.mkdir(parents=True, exist_ok=True)
@@ -2448,7 +2942,7 @@ def _run_training(
     wsd = WSDCurriculum(a) if getattr(a, "curriculum_mode", None) == "wsd_12_48_40" else None
     alignment = (TapAlignment(m, a.tap_loss_weights, boundary_layer, a.tap_jl_dim, a.tap_jl_seed, cache_iter)
                  if a.tap_loss_weights else None)
-    swa = CooldownAverage()
+    swa = CooldownAverage(device=getattr(a, "swa_device", "cpu"))
     swa_selected = False
     snapshots = min(a.p2b_swa_snapshots, a.total_steps - wsd.decay) if wsd else 0
     shared_head = verify_shared_head(m, teacher, a.shared_head) if teacher is not None else False
@@ -2534,11 +3028,33 @@ def _run_training(
         if cache_iter is not None:
             cached_batches = resources.batches(active_accum, need_topk=not wsd or wsd.phase != "p1a")
             gold_batches: list[torch.Tensor] = []
+            gold_is_selfgen: list[torch.Tensor | None] | None = None
             step_tokens = sum(int(cb.input_ids.numel()) for cb in cached_batches)
         else:
             assert stream is not None
             cached_batches = None
-            gold_batches = [stream.batch(active_bsz, device) for _ in range(active_accum)]
+            sg_frac = float(getattr(a, "selfgen_mix_frac", 0.0))
+            if selfgen_stream is not None and sg_frac > 0.0:
+                if selfgen_stream.seq_len != active_seq:
+                    selfgen_stream.set_seq_len(active_seq)
+                n_sg_rows = max(0, min(active_bsz, int(round(active_bsz * sg_frac))))
+                n_web_rows = active_bsz - n_sg_rows
+                gold_batches = []
+                gold_is_selfgen = []
+                for _ in range(active_accum):
+                    parts = []
+                    flags = []
+                    if n_web_rows > 0:
+                        parts.append(stream.batch(n_web_rows, device))
+                        flags.append(torch.zeros(n_web_rows, device=device, dtype=torch.bool))
+                    if n_sg_rows > 0:
+                        parts.append(selfgen_stream.batch(n_sg_rows, device))
+                        flags.append(torch.ones(n_sg_rows, device=device, dtype=torch.bool))
+                    gold_batches.append(torch.cat(parts, dim=0))
+                    gold_is_selfgen.append(torch.cat(flags, dim=0))
+            else:
+                gold_batches = [stream.batch(active_bsz, device) for _ in range(active_accum)]
+                gold_is_selfgen = None
             if a.prepend_bos:
                 gold_batches = [prepend_bos_tokens(x, getattr(tok, "bos_token_id", None)) for x in gold_batches]
             step_tokens = sum(int(b.numel()) for b in gold_batches)
@@ -2604,6 +3120,13 @@ def _run_training(
             kd_divergence=divergence, jsd_beta=beta, kl_difficulty_weight=a.kl_difficulty_weight,
             phase=wsd.phase if wsd else "cosine_standard",
             per_group_grad_clip=getattr(a, "per_group_grad_clip", False),
+            web_kd_temp=float(getattr(a, "web_kd_temp", 1.0)),
+            web_ce_weight=float(getattr(a, "web_ce_weight", 1.0)),
+            web_kl_weight=float(getattr(a, "web_kl_weight", 1.0)),
+            selfgen_kd_temp=float(getattr(a, "selfgen_kd_temp", 1.0)),
+            selfgen_ce_weight=float(getattr(a, "selfgen_ce_weight", 1.0)),
+            selfgen_kl_weight=float(getattr(a, "selfgen_kl_weight", 1.0)),
+            gold_is_selfgen=gold_is_selfgen,
         )
         if wsd:
             wsd.observe(step + 1, metrics)
@@ -2611,7 +3134,9 @@ def _run_training(
                 idx, length = step - wsd.decay, a.total_steps - wsd.decay
                 if (idx + 1) * snapshots // length > idx * snapshots // length:
                     swa.update(m)
-            metrics.update(phase=wsd.phase, group_lrs={g["name"]: float(g["lr"]) for g in opt.param_groups})
+            metrics.update(phase=wsd.phase, group_lrs=_group_lr_telemetry(opt))
+        elif isinstance(opt, HybridMuon):
+            metrics.update(group_lrs=_group_lr_telemetry(opt))
         if device.type == "cuda":
             torch.cuda.current_stream(device).synchronize()
         duration = max(1e-6, time.monotonic() - tick)
@@ -2636,7 +3161,9 @@ def _run_training(
                 step=step,
                 device=device,
                 log_samples=a.log_samples,
-                amp_dtype=amp_dtype, prepend_bos=a.prepend_bos,
+                amp_dtype=amp_dtype,
+                prepend_bos=a.prepend_bos,
+                eval_batch_size=getattr(a, "eval_batch_size", None),
             )
             val_stats.update(measured)
             last_eval_step = step
@@ -2678,7 +3205,10 @@ def _run_training(
             tile_size=a.loss_tile_size,
             step=step,
             device=device,
-            log_samples=a.log_samples, amp_dtype=amp_dtype, prepend_bos=a.prepend_bos,
+            log_samples=a.log_samples,
+            amp_dtype=amp_dtype,
+            prepend_bos=a.prepend_bos,
+            eval_batch_size=getattr(a, "eval_batch_size", None),
         )
         val_stats.update(measured)
         save_best_and_summary(step, score, force_save=True)
@@ -2690,8 +3220,19 @@ def _run_training(
         resources.collect()
         swa.swap(m)
         try:
-            averaged, score = evaluate_windows(m, tok, datasets, a.output_dir, a.loss_tile_size, step,
-                                               device, False, amp_dtype, a.prepend_bos)
+            averaged, score = evaluate_windows(
+                m,
+                tok,
+                datasets,
+                a.output_dir,
+                a.loss_tile_size,
+                step,
+                device,
+                False,
+                amp_dtype,
+                a.prepend_bos,
+                eval_batch_size=getattr(a, "eval_batch_size", None),
+            )
             if math.isfinite(score) and score <= best_score:
                 swa_selected = True
                 val_stats.update(averaged)
@@ -2715,6 +3256,16 @@ def _run_training(
         tokens_seen=tokens_seen,
         prepend_bos=a.prepend_bos,
         bos_token_id=getattr(tok, "bos_token_id", None) if a.prepend_bos else None,
+        enable_thinking=resolve_enable_thinking(getattr(a, "enable_thinking", "auto"), a.model_id),
+        dual_mode_kd=dict(
+            web_kd_temp=float(getattr(a, "web_kd_temp", 1.0)),
+            web_ce_weight=float(getattr(a, "web_ce_weight", 1.0)),
+            web_kl_weight=float(getattr(a, "web_kl_weight", 1.0)),
+            selfgen_kd_temp=float(getattr(a, "selfgen_kd_temp", 1.0)),
+            selfgen_ce_weight=float(getattr(a, "selfgen_ce_weight", 1.0)),
+            selfgen_kl_weight=float(getattr(a, "selfgen_kl_weight", 1.0)),
+        ),
+        swa_device=getattr(a, "swa_device", "cpu"),
         p2b_swa_snapshots=swa.count,
         p2b_swa_selected=swa_selected,
         best_mean_nll=best_score if math.isfinite(best_score) else None,
@@ -2909,6 +3460,7 @@ def main(argv: list[str] | None = None) -> None:
             include_wikitext2=a.include_wikitext2_train,
             wiki_train_path=a.wiki_train,
             heldout_paths=[a.wiki_valid, a.wiki_test, a.c4_val, a.c4_test],
+            enable_thinking=resolve_enable_thinking(a.enable_thinking, a.model_id),
         )
 
     if a.stage2_seq_len > row_len:
@@ -2916,6 +3468,13 @@ def main(argv: list[str] | None = None) -> None:
 
     datasets = load_eval_datasets(a, tok, corpus_path, row_len)
     stream = None if cache_iter is not None else FlexStream(corpus_path, row_len=row_len, seq_len=a.seq_len, seed=a.seed)
+    selfgen_stream = None
+    if cache_iter is None and getattr(a, "selfgen_corpus_file", None) is not None and a.selfgen_mix_frac > 0.0:
+        sg_path = a.selfgen_corpus_file
+        if not sg_path.exists():
+            raise FileNotFoundError(f"--selfgen-corpus-file not found: {sg_path}")
+        sg_row_len = row_len if sg_path.stat().st_size % (4 * row_len) == 0 else a.seq_len
+        selfgen_stream = FlexStream(sg_path, row_len=sg_row_len, seq_len=a.seq_len, seed=a.seed + 313)
     prompt_stream = (
         FlexStream(corpus_path, row_len=row_len, seq_len=(cache_iter.seq_len if cache_iter is not None else a.seq_len), seed=a.seed + 777)
         if a.onpolicy_frac > 0.0
@@ -2960,7 +3519,19 @@ def main(argv: list[str] | None = None) -> None:
         n_comp = compile_transformer_backbones(model, teacher) if teacher is not None else compile_transformer_backbones(model, nn.Module())
         print(f"[compile] enabled block-level torch.compile(dynamic=True) on {n_comp} blocks", flush=True)
 
-    run_training(model, teacher, boundary_layer, stream, prompt_stream, tok, datasets, a, device, cache_iter=cache_iter)
+    run_training(
+        model,
+        teacher,
+        boundary_layer,
+        stream,
+        prompt_stream,
+        tok,
+        datasets,
+        a,
+        device,
+        cache_iter=cache_iter,
+        selfgen_stream=selfgen_stream,
+    )
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()

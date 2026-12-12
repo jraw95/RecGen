@@ -72,74 +72,227 @@ def _window_attention(q, k, v, window):
     return None
 
 
-def _quantize_fp8(x):
-    scale = x.detach().abs().amax().float().clamp_min(1e-12) / 448
-    return (x.float() / scale).clamp_(-448, 448).to(torch.float8_e4m3fn), scale
+@lru_cache(maxsize=8)
+def _is_hopper_cuda(device_index: int) -> bool:
+    if getattr(torch.version, "hip", None) is not None or not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(device_index)[0] >= 9
 
 
-def _frozen_mm(x, weight, scale):
-    flat = x.reshape(-1, x.size(-1))
-    if (flat.is_cuda and torch.version.hip is None and hasattr(torch, "_scaled_mm")
-            and torch.cuda.get_device_capability(x.device)[0] >= 9
-            and all(size % 16 == 0 for size in weight.shape) and len(flat) % 16 == 0):
+@lru_cache(maxsize=1)
+def _scaled_mm_supports_fast_accum() -> bool:
+    if not hasattr(torch, "_scaled_mm"):
+        return False
+    try:
+        from inspect import signature
+        return "use_fast_accum" in signature(torch._scaled_mm).parameters
+    except (TypeError, ValueError):
+        return True
+
+
+def _scaled_mm_call(a: torch.Tensor, b: torch.Tensor, scale_a: torch.Tensor, scale_b: torch.Tensor, out_dtype: torch.dtype):
+    if _scaled_mm_supports_fast_accum():
         try:
-            quant, sx = _quantize_fp8(flat.contiguous())
-            result = torch._scaled_mm(quant, weight.contiguous().t(),
-                                      scale_a=sx.view(1), scale_b=scale.view(1),
-                                      out_dtype=x.dtype)
-            if isinstance(result, tuple):
-                result = result[0]
-            return result.view(*x.shape[:-1], weight.size(0))
+            result = torch._scaled_mm(
+                a, b, scale_a=scale_a, scale_b=scale_b, out_dtype=out_dtype, use_fast_accum=True
+            )
+            return result[0] if isinstance(result, tuple) else result
+        except TypeError:
+            pass
+    result = torch._scaled_mm(a, b, scale_a=scale_a, scale_b=scale_b, out_dtype=out_dtype)
+    return result[0] if isinstance(result, tuple) else result
+
+
+@lru_cache(maxsize=8)
+def _supports_rowwise_scaled_mm(device_index: int) -> bool:
+    """Probe once on CUDA SM90+ whether torch._scaled_mm supports rowwise (M, 1) x (1, N) scales."""
+    if not _is_hopper_cuda(device_index) or not hasattr(torch, "_scaled_mm"):
+        return False
+    try:
+        dev = torch.device("cuda", device_index)
+        a = torch.zeros((16, 16), device=dev, dtype=torch.float8_e4m3fn)
+        b = torch.zeros((16, 16), device=dev, dtype=torch.float8_e4m3fn).t()
+        sa = torch.ones((16, 1), device=dev, dtype=torch.float32)
+        sb = torch.ones((1, 16), device=dev, dtype=torch.float32)
+        _scaled_mm_call(a, b, sa, sb, torch.bfloat16)
+        return True
+    except (TypeError, RuntimeError):
+        return False
+
+
+@lru_cache(maxsize=32)
+def _ones_row_scale(width: int, device_type: str, device_index: int | None) -> torch.Tensor:
+    dev = torch.device(device_type, device_index) if device_index is not None else torch.device(device_type)
+    return torch.ones((1, width), device=dev, dtype=torch.float32)
+
+
+def _quantize_fp8_tensorwise(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    scale = x.detach().abs().amax().float().clamp_min(1e-12) / 448.0
+    return (x.float() / scale).clamp_(-448.0, 448.0).to(torch.float8_e4m3fn), scale
+
+
+def _quantize_fp8_rowwise(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    scale = x.detach().abs().amax(dim=-1, keepdim=True).float().clamp_min(1e-12) / 448.0
+    return (x.float() / scale).clamp_(-448.0, 448.0).to(torch.float8_e4m3fn), scale
+
+
+def _quantize_fp8(x: torch.Tensor, rowwise: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    return _quantize_fp8_rowwise(x) if rowwise else _quantize_fp8_tensorwise(x)
+
+
+def _can_use_scaled_mm(flat: torch.Tensor, rows: int, cols: int) -> bool:
+    if not flat.is_cuda or not hasattr(torch, "_scaled_mm"):
+        return False
+    dev_idx = flat.device.index if flat.device.index is not None else 0
+    return (
+        _is_hopper_cuda(dev_idx)
+        and rows % 16 == 0
+        and cols % 16 == 0
+        and len(flat) % 16 == 0
+    )
+
+
+def _frozen_mm_fwd(x: torch.Tensor, weight_fp8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    flat = x.reshape(-1, x.size(-1))
+    out_features, in_features = weight_fp8.shape
+    if _can_use_scaled_mm(flat, out_features, in_features):
+        try:
+            mat_b = weight_fp8.t()  # (in, out) col-major view, zero copy
+            if scale.ndim == 2:
+                quant, sx = _quantize_fp8_rowwise(flat.contiguous())
+                result = _scaled_mm_call(quant, mat_b, sx, scale.view(1, -1), x.dtype)
+            else:
+                quant, sx = _quantize_fp8_tensorwise(flat.contiguous())
+                result = _scaled_mm_call(quant, mat_b, sx.view(1), scale.view(1), x.dtype)
+            return result.view(*x.shape[:-1], out_features)
         except (TypeError, RuntimeError) as exc:
             if isinstance(exc, torch.OutOfMemoryError):
                 raise
-    return F.linear(x, (weight.float() * scale).to(x.dtype))
+    return F.linear(x, (weight_fp8.float() * scale).to(x.dtype))
+
+
+def _frozen_mm_bwd(grad: torch.Tensor, weight_fp8_t: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Compute dX = grad @ W using pre-stored transposed weight_fp8_t (in, out) with zero transpose copy."""
+    flat = grad.reshape(-1, grad.size(-1))
+    in_features, out_features = weight_fp8_t.shape
+    if _can_use_scaled_mm(flat, in_features, out_features):
+        try:
+            mat_b = weight_fp8_t.t()  # (out, in) col-major view, zero copy
+            if scale.ndim == 2:
+                # Absorb per-output-channel weight scale into grad along the reduction axis.
+                flat_scaled = flat.float() * scale.view(1, -1)
+                qg, sg = _quantize_fp8_rowwise(flat_scaled)
+                sb = _ones_row_scale(in_features, grad.device.type, grad.device.index)
+                result = _scaled_mm_call(qg, mat_b, sg, sb, grad.dtype)
+            else:
+                qg, sg = _quantize_fp8_tensorwise(flat.contiguous())
+                result = _scaled_mm_call(qg, mat_b, sg.view(1), scale.view(1), grad.dtype)
+            return result.view(*grad.shape[:-1], in_features)
+        except (TypeError, RuntimeError) as exc:
+            if isinstance(exc, torch.OutOfMemoryError):
+                raise
+    w_t = weight_fp8_t.float() * (scale.view(1, -1) if scale.ndim == 2 else scale)
+    return F.linear(grad, w_t.to(grad.dtype))
 
 
 class _FrozenMM(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, scale):
-        ctx.save_for_backward(weight, scale)
-        return _frozen_mm(x, weight, scale)
+    def forward(ctx, x, weight_fp8, weight_fp8_t, scale):
+        ctx.save_for_backward(weight_fp8_t, scale)
+        return _frozen_mm_fwd(x, weight_fp8, scale)
 
     @staticmethod
     def backward(ctx, grad):
-        weight, scale = ctx.saved_tensors
-        return _frozen_mm(grad, weight.t(), scale), None, None
+        weight_fp8_t, scale = ctx.saved_tensors
+        return _frozen_mm_bwd(grad, weight_fp8_t, scale), None, None, None
 
 
 class FrozenFP8Linear(nn.Module):
-    """Static tensorwise E4M3 weights. Only the activation receives gradients."""
+    """Static E4M3 FP8 frozen linear (per-channel rowwise by default) with lossless CPU BF16 master."""
 
-    def __init__(self, layer: nn.Linear):
+    def __init__(self, layer: nn.Linear, *, rowwise: bool = True):
         super().__init__()
         self.in_features, self.out_features = layer.in_features, layer.out_features
         self.input_dtype = layer.weight.dtype
-        w, scale = _quantize_fp8(layer.weight.detach())
-        self.register_buffer("weight_fp8", w)
-        self.register_buffer("scale", scale)
+        raw = layer.weight.detach()
+        use_rowwise = bool(rowwise)
+        if use_rowwise and raw.is_cuda:
+            dev_idx = raw.device.index if raw.device.index is not None else 0
+            if _is_hopper_cuda(dev_idx) and not _supports_rowwise_scaled_mm(dev_idx):
+                use_rowwise = False
+        self.rowwise = use_rowwise
+        # Preserve a lossless CPU BF16 master outside GPU VRAM and outside state_dict().
+        self._master_weight_cpu: torch.Tensor | None = (
+            raw.to(device="cpu", dtype=torch.bfloat16, copy=True) if raw.device.type != "meta" else None
+        )
+        w, scale = _quantize_fp8(raw, rowwise=self.rowwise)
+        self.register_buffer("weight_fp8", w.contiguous())
+        self.register_buffer("scale", scale.contiguous())
+        # Pre-stored contiguous transposed FP8 weights avoid multi-GB backward transpose copies.
+        self.register_buffer("weight_fp8_t", self.weight_fp8.t().contiguous(), persistent=False)
         self.register_buffer("bias", None if layer.bias is None else layer.bias.detach())
         self.train(layer.training)
 
     def _load_from_state_dict(self, state_dict, prefix, *args):
         if prefix + "weight" in state_dict:
-            w, scale = _quantize_fp8(state_dict.pop(prefix + "weight"))
-            state_dict[prefix + "weight_fp8"] = w
-            state_dict[prefix + "scale"] = scale
+            raw = state_dict.pop(prefix + "weight")
+            self._master_weight_cpu = (
+                raw.detach().to(device="cpu", dtype=torch.bfloat16, copy=True)
+                if raw.device.type != "meta"
+                else None
+            )
+            w, scale = _quantize_fp8(raw, rowwise=self.rowwise)
+            state_dict[prefix + "weight_fp8"] = w.contiguous()
+            state_dict[prefix + "scale"] = scale.contiguous()
+        elif prefix + "weight_fp8" in state_dict:
+            # Pure FP8 reload has no lossless BF16 source; clear stale CPU master.
+            self._master_weight_cpu = None
+        if prefix + "scale" in state_dict:
+            incoming_scale = state_dict[prefix + "scale"]
+            if incoming_scale.shape != self.scale.shape:
+                self.scale = torch.empty(
+                    incoming_scale.shape, dtype=self.scale.dtype, device=self.scale.device
+                )
+            self.rowwise = incoming_scale.ndim == 2
         super()._load_from_state_dict(state_dict, prefix, *args)
+        if self.weight_fp8.device.type != "meta":
+            self.weight_fp8_t = self.weight_fp8.t().contiguous()
 
     @property
-    def weight(self):
+    def row_scale(self) -> torch.Tensor | None:
+        return self.scale if self.scale.ndim == 2 else None
+
+    @property
+    def weight(self) -> torch.Tensor:
+        """Dequantized FP8 weight matching forward/backward compute."""
         return (self.weight_fp8.float() * self.scale).to(self.input_dtype)
 
-    def forward(self, x):
+    def master_weight(
+        self,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Lossless CPU BF16 master copy for adapter merging and BF16 checkpoint export."""
+        target_device = self.weight_fp8.device if device is None else device
+        target_dtype = self.input_dtype if dtype is None else dtype
+        if self._master_weight_cpu is not None:
+            return self._master_weight_cpu.to(device=target_device, dtype=target_dtype)
+        return self.weight.to(device=target_device, dtype=target_dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.is_cuda and torch.is_autocast_enabled():
             x = x.to(torch.get_autocast_dtype("cuda"))
-        y = _FrozenMM.apply(x, self.weight_fp8, self.scale)
+        y = _FrozenMM.apply(x, self.weight_fp8, self.weight_fp8_t, self.scale)
         return y if self.bias is None else y + self.bias.to(y.dtype)
 
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"bias={self.bias is not None}, rowwise={self.rowwise}"
+        )
 
-def freeze_fp8_linears(model: nn.Module) -> int:
+
+def freeze_fp8_linears(model: nn.Module, *, rowwise: bool = True) -> int:
     """Replace frozen backbone projections, including the bases of LoRA wrappers."""
     count = 0
     # Keep names only so each replaced full-precision weight can be reclaimed immediately.
@@ -150,7 +303,7 @@ def freeze_fp8_linears(model: nn.Module) -> int:
     for name in names:
         layer = model.get_submodule(name)
         if type(layer) is nn.Linear:
-            model.set_submodule(name, FrozenFP8Linear(layer))
+            model.set_submodule(name, FrozenFP8Linear(layer, rowwise=rowwise))
             count += 1
     return count
 
@@ -351,7 +504,7 @@ class LoRALinear(nn.Module):
         return out + delta.to(out.dtype)
 
     def merged_weight(self) -> torch.Tensor:
-        weight = self.base.weight
+        weight = self.base.master_weight() if isinstance(self.base, FrozenFP8Linear) else self.base.weight
         dtype = torch.float64 if weight.dtype == torch.float64 else torch.float32
         with torch.amp.autocast(device_type=weight.device.type, enabled=False):
             delta = (self.lora_b.to(dtype) @ self.lora_a.to(dtype)) * self.scaling
@@ -391,7 +544,7 @@ class PackedLoRA(nn.Module):
         return out + torch.cat([a(x) for a in self.adapters], -1).to(out.dtype)
 
     def merged_weight(self):
-        weight = self.base.weight
+        weight = self.base.master_weight() if isinstance(self.base, FrozenFP8Linear) else self.base.weight
         delta = torch.cat([(a.lora_b.float() @ a.lora_a.float()) * a.scaling for a in self.adapters])
         return (weight.float() + delta).to(weight.dtype)
 
@@ -487,8 +640,8 @@ def _block_mask_supports_compute_q_blocks() -> bool:
 _BLOCK_MASK_HAS_COMPUTE_Q_BLOCKS = _block_mask_supports_compute_q_blocks()
 
 
-@lru_cache(maxsize=16)
-def _band_mask(n, m, window, device):
+@lru_cache(maxsize=32)
+def _band_mask(n, m, window, device, for_backward: bool = False):
     from torch.nn.attention.flex_attention import BlockMask
 
     def allowed(b, h, i, j):
@@ -497,29 +650,39 @@ def _band_mask(n, m, window, device):
 
     # Construct only the intersecting tiles, without a dense per-token mask.
     tile = 128
+    kv_blocks = (m + tile - 1) // tile
     start = torch.arange(0, n, tile, dtype=torch.int32, device=device) + (m - n)
     first = (start - window + 1).clamp_min(0) // tile
     last = (start + tile - 1).clamp_max(m - 1) // tile
     count = (last - first + 1)[None, None]
-    offsets = torch.arange(2 + math.ceil(window / tile), device=device, dtype=torch.int32)
-    indices = (first[:, None] + offsets).clamp_max((m - 1) // tile)[None, None]
+    # Backward q-block transpose expects indices width == kv_blocks; forward-only needs only the band width.
+    width = kv_blocks if for_backward else (2 + math.ceil(window / tile))
+    offsets = torch.arange(width, device=device, dtype=torch.int32)
+    indices = (first[:, None] + offsets).clamp_max(kv_blocks - 1)[None, None]
     kwargs = {"BLOCK_SIZE": tile, "mask_mod": allowed, "seq_lengths": (n, m)}
     if _BLOCK_MASK_HAS_COMPUTE_Q_BLOCKS:
-        kwargs["compute_q_blocks"] = False
+        kwargs["compute_q_blocks"] = bool(for_backward)
     return BlockMask.from_kv_blocks(count, indices, **kwargs)
 
 
 def _continuation_attention(q, k, v, window, dropout, enable_gqa: bool | None = None):
     n, m = q.size(2), k.size(2)
     gqa = bool(q.size(1) != k.size(1)) if enable_gqa is None else bool(enable_gqa)
-    if not dropout and not torch.is_grad_enabled():
-        if window is None or m <= window:
+    grad_enabled = torch.is_grad_enabled()
+    if not dropout:
+        if not grad_enabled and (window is None or m <= window):
             out = _split_flash_attention(q, k, v)
             if out is not None:
                 return out
-        if q.is_cuda and not torch.compiler.is_compiling():
+        # Allow FlexAttention during inference AND during CUDA sliding-window training when
+        # flash_attn is unavailable and we are not inside an outer torch.compile trace.
+        if (
+            q.is_cuda
+            and not torch.compiler.is_compiling()
+            and (not grad_enabled or window is not None)
+        ):
             try:
-                mask = _band_mask(n, m, min(window or m, m), q.device)
+                mask = _band_mask(n, m, min(window or m, m), q.device, for_backward=grad_enabled)
                 return _compiled_flex()(q, k, v, block_mask=mask, enable_gqa=gqa)
             except (ImportError, AttributeError, RuntimeError, TypeError, AssertionError) as exc:
                 if isinstance(exc, torch.OutOfMemoryError):

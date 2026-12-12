@@ -230,7 +230,7 @@ class LossTests(unittest.TestCase):
                     inputs = (h, w, labels, ids, p[:, :-1].log(), p[:, -1].log())
                     actual = tiled_linear_ce_bucket_kd(*inputs, **opts)
                 mix = .25 * p + .75 * q
-                jsd = (.25 * p * (p / mix).log() + .75 * q * (q / mix).log()).sum(-1)
+                jsd = (.25 * p * (p / mix).log() + .75 * q * (q / mix).log()).sum(-1) / (.25 * .75)
                 kl = (p * (p / q).log()).sum(-1).detach()
                 factor = (.5 + .5 * (kl / kl.mean()).sqrt()).clamp(.4, 2.)
                 factor *= torch.tensor(offsets)[(torch.arange(14) % 7 + 1) % 4]

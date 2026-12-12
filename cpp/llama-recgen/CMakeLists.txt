@@ -1,0 +1,5 @@
+set(TARGET llama-recgen)
+add_executable(${TARGET} llama-recgen.cpp recgen.cpp recgen.h)
+target_link_libraries(${TARGET} PRIVATE llama ggml)
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+install(TARGETS ${TARGET} RUNTIME)

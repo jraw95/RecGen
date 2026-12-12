@@ -72,6 +72,7 @@ public:
     ~runtime();
     void commit(const tokens & block);
     void commit_batch(const tokens & blocks);
+    void reset() { position = 0; last = -1; active = 0; committed = 0; }
     // Select the prefix after a chunk in the most recent batch for teacher forcing.
     void select_chunk(int index, int token);
     // Populate local KV for a partial prompt without computing the output projection.

@@ -17,7 +17,7 @@ using std::string;
 struct options {
     string model, prompt, dump, device = "auto";
     tokens ids;
-    bool text = false, bench = false, mtp = false, cpu_embd = false;
+    bool text = false, bench = false, mtp = false, cpu_embd = false, serve_stdio = false;
     int predict = 32, capacity = 2048, threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
     int batch = 64, top_k = 0, seed = -1;
     float temp = 0, top_p = 1;
@@ -71,9 +71,10 @@ static options parse(int argc, char ** argv) {
         else if (arg == "--temp")        { o.temp = std::stof(next()); }
         else if (arg == "--bench")       { o.bench = true; }
         else if (arg == "--mtp")         { o.mtp = true; }
+        else if (arg == "--serve-stdio") { o.serve_stdio = true; }
         else { throw std::invalid_argument("Unknown option: " + arg); }
     }
-    if (o.model.empty() || o.text != o.ids.empty()) {
+    if (o.model.empty() || (!o.serve_stdio && o.text != o.ids.empty())) {
         throw std::invalid_argument("Specify model and exactly one prompt source");
     }
     if (!o.capacity || !o.threads || !o.batch || !std::isfinite(o.temp) || o.temp < 0 ||
@@ -104,14 +105,47 @@ static model_ptr tokenizer(const recgen::file & f) {
     return result;
 }
 
-static tokens tokenize(const llama_vocab * vocab, const string & text) {
+static tokens tokenize(const llama_vocab * vocab, const string & text, bool add_bos = true) {
     tokens result(text.size() + 16);
-    int n = llama_tokenize(vocab, text.data(), text.size(), result.data(), result.size(), true, true);
+    int n = llama_tokenize(vocab, text.data(), text.size(), result.data(), result.size(), add_bos, true);
+    if (n < 0) {
+        result.resize(-n + 16);
+        n = llama_tokenize(vocab, text.data(), text.size(), result.data(), result.size(), add_bos, true);
+    }
     if (n < 0) {
         throw std::runtime_error("Prompt tokenization failed");
     }
     result.resize(n);
     return result;
+}
+
+static string hex_encode(const string & s) {
+    static const char hex[] = "0123456789abcdef";
+    string out;
+    out.reserve(s.size() * 2);
+    for (unsigned char c : s) {
+        out.push_back(hex[c >> 4]);
+        out.push_back(hex[c & 0xf]);
+    }
+    return out;
+}
+
+static string hex_decode(const string & h) {
+    if (h.size() % 2 != 0) {
+        throw std::invalid_argument("Odd hex length");
+    }
+    auto val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        throw std::invalid_argument("Invalid hex char");
+    };
+    string out;
+    out.reserve(h.size() / 2);
+    for (size_t i = 0; i < h.size(); i += 2) {
+        out.push_back(char((val(h[i]) << 4) | val(h[i + 1])));
+    }
+    return out;
 }
 
 static string detokenize(const llama_vocab * vocab, const tokens & ids) {
@@ -177,6 +211,108 @@ public:
         return pool[keep - 1].id;
     }
 };
+
+static void serve_stdio(options o) {
+    recgen::file f(o.model);
+    model_ptr tok = tokenizer(f);
+    const llama_vocab * vocab = llama_model_get_vocab(tok.get());
+    recgen::runtime r(f, o.capacity, o.threads, o.device, o.kv_type, o.batch, o.cpu_embd);
+    const double mib = 1024.0 * 1024.0;
+    std::cout << "READY " << r.device_name() << ' ' << (r.weight_bytes / mib) << ' ' << r.capacity * r.chunk << '\n' << std::flush;
+
+    using clock = std::chrono::steady_clock;
+    string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        if (line == "QUIT") break;
+        try {
+            std::istringstream iss(line);
+            int max_tok = 256, top_k = 40, add_bos_int = 1;
+            float temp = 0.6f, top_p = 0.9f;
+            string hex_prompt;
+            if (!(iss >> max_tok >> temp >> top_k >> top_p >> add_bos_int >> hex_prompt)) {
+                std::cout << "ERR bad_request\n" << std::flush;
+                continue;
+            }
+            string prompt = hex_decode(hex_prompt);
+            tokens ids = tokenize(vocab, prompt, add_bos_int != 0);
+            if (ids.empty()) {
+                ids.push_back(llama_vocab_bos(vocab));
+            }
+            const int max_total = r.capacity * r.chunk;
+            if (int(ids.size()) >= max_total) {
+                ids.erase(ids.begin(), ids.end() - (max_total - std::max(1, std::min(max_tok, 64))));
+            }
+            max_tok = std::min(max_tok, max_total - int(ids.size()) - 1);
+            r.reset();
+
+            options req_opt = o;
+            req_opt.temp = std::max(0.0f, temp);
+            req_opt.top_k = std::max(0, top_k);
+            req_opt.top_p = std::clamp(top_p, 0.01f, 1.0f);
+            req_opt.seed = -1;
+            sampler sampling(req_opt);
+            int candidates = req_opt.temp == 0.0f ? 1 : (req_opt.top_k > 0 ? std::min(req_opt.top_k, r.vocab) : 0);
+
+            auto start = clock::now();
+            size_t cursor = 0;
+            while (ids.size() - cursor >= size_t(r.chunk)) {
+                int n = std::min<size_t>(r.batch_chunks, (ids.size() - cursor) / r.chunk);
+                size_t end = cursor + size_t(n) * r.chunk;
+                r.commit_batch(tokens(ids.begin() + cursor, ids.begin() + end));
+                cursor = end;
+            }
+            tokens block(ids.begin() + cursor, ids.end());
+            if (!block.empty() && max_tok > 0) {
+                r.prime(tokens(block.begin(), block.end() - 1));
+            }
+            auto prefilled = clock::now();
+
+            tokens generated;
+            string prev_text;
+            while (int(generated.size()) < max_tok) {
+                int offset = int(block.size());
+                tokens input;
+                if (offset) input.push_back(block.back());
+                int k = offset || !o.mtp ? 0 : std::min(r.drafts, max_tok - int(generated.size()) - 1);
+                const auto & pred = r.decode(offset, input, candidates, k);
+                bool hit_eog = false;
+                for (int j = 0; j <= k; ++j) {
+                    int id = sampling.sample(pred, j, r.vocab);
+                    if (llama_vocab_is_eog(vocab, id)) {
+                        hit_eog = true;
+                        break;
+                    }
+                    block.push_back(id);
+                    generated.push_back(id);
+                    string cur_text = detokenize(vocab, generated);
+                    if (cur_text.size() > prev_text.size()) {
+                        string delta = cur_text.substr(prev_text.size());
+                        prev_text = cur_text;
+                        std::cout << "T " << hex_encode(delta) << '\n' << std::flush;
+                    }
+                    if (j == k || id != pred.drafts[j]) break;
+                }
+                if (hit_eog) break;
+                if (int(block.size()) == r.chunk) {
+                    r.commit(block);
+                    block.clear();
+                }
+            }
+            auto end = clock::now();
+            double pre = std::chrono::duration<double>(prefilled - start).count();
+            double dec = std::chrono::duration<double>(end - prefilled).count();
+            double pre_tps = pre > 0 ? ids.size() / pre : 0.0;
+            double dec_tps = dec > 0 ? generated.size() / dec : 0.0;
+            double coarse_mib = r.enc.bytes(r.position) / mib;
+            std::cout << "DONE " << pre_tps << ' ' << dec_tps << ' ' << ids.size() << ' '
+                      << generated.size() << ' ' << coarse_mib << ' ' << (r.weight_bytes / mib)
+                      << ' ' << r.device_name() << '\n' << std::flush;
+        } catch (const std::exception & e) {
+            std::cout << "ERR " << hex_encode(e.what()) << '\n' << std::flush;
+        }
+    }
+}
 
 static void generate(options o) {
     recgen::file f(o.model);
@@ -328,7 +464,12 @@ int main(int argc, char ** argv) {
         } else if (argc == 5 && string(argv[1]) == "--quantize") {
             recgen::file(argv[2]).quantize(argv[3], argv[4]);
         } else {
-            generate(parse(argc, argv));
+            auto opt = parse(argc, argv);
+            if (opt.serve_stdio) {
+                serve_stdio(std::move(opt));
+            } else {
+                generate(std::move(opt));
+            }
         }
     } catch (const std::exception & e) {
         std::cerr << "llama-recgen: " << e.what() << '\n';

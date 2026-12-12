@@ -176,6 +176,11 @@ class LoRALinear(nn.Module):
         return self.base.out_features
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Pure BF16 adapters must round once, at the same point as a BF16 export.
+        # Mixed-precision training keeps FP32 masters and the low-rank GEMMs below.
+        if (self.base.weight.dtype == self.lora_a.dtype == self.lora_b.dtype == torch.bfloat16
+                and (not self.training or isinstance(self.dropout, nn.Identity))):
+            return F.linear(x.bfloat16(), self.merged_weight(), self.base.bias)
         out = self.base(x.to(self.base.weight.dtype) if x.dtype != self.base.weight.dtype else x)
         dx = self.dropout(x)
         # Astra-8 P2 #6: only FP16 risks pre-scaling overflow (max 65504); BF16 shares FP32's
@@ -190,25 +195,21 @@ class LoRALinear(nn.Module):
             delta = F.linear(F.linear(dx.float(), self.lora_a.float()), self.lora_b.float()) * float(self.scaling)
         return out + delta.to(out.dtype)
 
+    def merged_weight(self) -> torch.Tensor:
+        weight = self.base.weight
+        dtype = torch.float64 if weight.dtype == torch.float64 else torch.float32
+        with torch.amp.autocast(device_type=weight.device.type, enabled=False):
+            delta = (self.lora_b.to(dtype) @ self.lora_a.to(dtype)) * self.scaling
+            return (weight.to(dtype) + delta).to(weight.dtype)
+
     @torch.no_grad()
     def merge_to_linear(self) -> nn.Linear:
-        dev = self.base.weight.device
-        dst_dtype = self.base.weight.dtype
-        acc_dtype = torch.float64 if dst_dtype == torch.float64 else torch.float32
-        merged = nn.Linear(
-            self.base.in_features,
-            self.base.out_features,
-            bias=self.base.bias is not None,
-            device=dev,
-            dtype=dst_dtype,
-        )
-        with torch.amp.autocast(device_type=dev.type, enabled=False):
-            delta = (self.lora_b.to(acc_dtype) @ self.lora_a.to(acc_dtype)) * float(self.scaling)
-            w = self.base.weight.to(acc_dtype) + delta
-            merged.weight.copy_(w.to(dst_dtype))
-        if self.base.bias is not None and merged.bias is not None:
-            merged.bias.copy_(self.base.bias)
-        return merged
+        # Avoid allocating and initializing a second full projection before the merge.
+        merged = nn.Linear(self.in_features, self.out_features, bias=self.base.bias is not None, device="meta")
+        merged.weight = nn.Parameter(self.merged_weight())
+        if self.base.bias is not None:
+            merged.bias = nn.Parameter(self.base.bias.detach().clone())
+        return merged.train(self.training)
 
 
 def _split_flash_attention(q, k, v):

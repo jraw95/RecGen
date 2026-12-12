@@ -96,6 +96,21 @@ def _empty_loss_result(
     return combined, zero_ce, zero_kl
 
 
+def _log1mexp_neg(x: torch.Tensor) -> torch.Tensor:
+    """Compute log(1 - exp(x)) accurately in FP32 for x <= 0 (returns -inf at x >= 0)."""
+    x_clamped = x.clamp(max=0.0)
+    ln2 = 0.6931471805599453
+    use_expm1 = x_clamped > -ln2
+    branch_small = torch.log1p(-torch.where(use_expm1, torch.zeros_like(x_clamped), x_clamped).exp())
+    neg_expm1 = -torch.expm1(torch.where(use_expm1, x_clamped, torch.full_like(x_clamped, -ln2)))
+    branch_large = torch.where(
+        neg_expm1 > 0.0,
+        neg_expm1.clamp(min=1e-45).log(),
+        torch.full_like(neg_expm1, float("-inf")),
+    )
+    return torch.where(use_expm1, branch_large, branch_small)
+
+
 class _TiledLinearCEBucketKDFn(torch.autograd.Function):
     @staticmethod
     def forward(  # type: ignore[override]
@@ -157,53 +172,61 @@ class _TiledLinearCEBucketKDFn(torch.autograd.Function):
                 z = F.linear(h_w, weight).float()  # (m, V)
                 # Center student logits in FP32 to prevent catastrophic cancellation under large offsets.
                 z.sub_(z.amax(dim=-1, keepdim=True))
-
                 lse_1 = torch.logsumexp(z, dim=-1, keepdim=True)  # (m, 1)
-                log_q_1 = z - lse_1
+                z.sub_(lse_1)  # z now holds log_q_1 in-place!
                 t_tile = targets[start:end].long()
                 if ce_weight > 0.0:
-                    ce_sum.add_(-log_q_1.gather(1, t_tile.unsqueeze(1)).squeeze(1).sum())
+                    ce_sum.add_(-z.gather(1, t_tile.unsqueeze(1)).squeeze(1).sum())
 
                 d_z: torch.Tensor | None = None
-                if need_grad:
-                    d_z = torch.zeros_like(z)
 
-                if ce_weight > 0.0 and d_z is not None:
-                    prob_1 = log_q_1.exp()
-                    prob_1.scatter_add_(
-                        1,
-                        t_tile.unsqueeze(1),
-                        torch.full((m, 1), -1.0, device=device, dtype=torch.float32),
-                    )
-                    d_z.add_(prob_1, alpha=ce_weight * inv_n)
-                    del prob_1
-
-                if use_kd:
+                if not use_kd:
+                    if need_grad and ce_weight > 0.0:
+                        z.exp_()
+                        z.scatter_add_(
+                            1,
+                            t_tile.unsqueeze(1),
+                            torch.full((m, 1), -1.0, device=device, dtype=torch.float32),
+                        )
+                        z.mul_(ce_weight * inv_n)
+                        d_z = z
+                else:
                     assert topk_ids is not None and topk_logprobs is not None and log_tail is not None
                     if temp == 1.0:
-                        z_s = z
-                        lse_t = lse_1
-                        log_q = log_q_1
+                        log_q = z
                     else:
-                        z_s = z / temp
-                        lse_t = torch.logsumexp(z_s, dim=-1, keepdim=True)
-                        log_q = z_s - lse_t  # (m, V)
+                        log_q = z / temp
+                        lse_t = torch.logsumexp(log_q, dim=-1, keepdim=True)
+                        log_q.sub_(lse_t)
 
                     idx = topk_ids[start:end].long()  # (m, K)
                     k_dim = idx.shape[1]
+                    vocab_dim = log_q.shape[1]
                     log_q_top = log_q.gather(1, idx)  # (m, K)
 
-                    # Numerically exact non-top-K log tail mass in centered coordinates.
-                    vocab_dim = z_s.shape[1]
+                    # O(K) exact tail log-mass via log1mexp on normal rows; exact masked fallback ONLY on
+                    # ultra-confident rows (lse_top > -1e-3, where 1 - q_top loses FP32 bits or underflows).
                     if k_dim < vocab_dim:
-                        z_masked = z_s.clone()
-                        z_masked.scatter_(1, idx, float("-inf"))
-                        lse_tail = torch.logsumexp(z_masked, dim=-1)  # (m,)
-                        log_q_tail = lse_tail - lse_t.squeeze(1)  # (m,)
+                        lse_top = torch.logsumexp(log_q_top, dim=-1)  # (m,)
+                        rare_mask = lse_top > -1e-3
+                        has_rare = bool(rare_mask.any().item())
+                        log_q_tail = _log1mexp_neg(lse_top)
+                        if has_rare:
+                            rare_idx = torch.nonzero(rare_mask, as_tuple=False).squeeze(-1)
+                            log_q_rare = log_q.index_select(0, rare_idx)
+                            idx_rare = idx.index_select(0, rare_idx)
+                            z_masked_rare = log_q_rare.clone()
+                            z_masked_rare.scatter_(1, idx_rare, float("-inf"))
+                            lse_tail_rare = torch.logsumexp(z_masked_rare, dim=-1)
+                            log_q_tail = log_q_tail.clone()
+                            log_q_tail.index_copy_(0, rare_idx, lse_tail_rare)
+                        else:
+                            rare_idx = log_q_rare = idx_rare = z_masked_rare = lse_tail_rare = None
                     else:
-                        z_masked = None
-                        lse_tail = torch.full((m,), float("-inf"), device=device, dtype=torch.float32)
-                        log_q_tail = lse_tail
+                        rare_mask = torch.zeros((m,), device=device, dtype=torch.bool)
+                        has_rare = False
+                        rare_idx = log_q_rare = idx_rare = z_masked_rare = lse_tail_rare = None
+                        log_q_tail = torch.full((m,), float("-inf"), device=device, dtype=torch.float32)
 
                     # Normalize cached teacher head+tail distribution in FP32 on read.
                     lp_top = topk_logprobs[start:end].float()
@@ -211,7 +234,7 @@ class _TiledLinearCEBucketKDFn(torch.autograd.Function):
                     has_tail = (
                         (k_dim < vocab_dim)
                         & torch.isfinite(lp_tail)
-                        & torch.isfinite(lse_tail)
+                        & torch.isfinite(log_q_tail)
                     )
                     lp_tail_safe = torch.where(
                         has_tail, lp_tail, torch.full_like(lp_tail, float("-inf"))
@@ -243,31 +266,114 @@ class _TiledLinearCEBucketKDFn(torch.autograd.Function):
                     )
                     kl_sum.add_((temp * temp) * (kl_head + kl_tail).sum())
 
-                    if d_z is not None:
-                        q = log_q.exp()
-                        # Exact unclamped gradient even for arbitrarily confident students:
-                        # For m not in S: T * (q_m - p_tail * exp(z_s,m - lse_tail))
-                        # For m in S:     T * (q_m - p_m)
-                        q_top = q.gather(1, idx)
-                        if z_masked is not None:
-                            # Mask inactive rows to -inf BEFORE exp so zero-tail rows never overflow to inf * 0 = NaN.
-                            safe_lse_tail = torch.where(
-                                has_tail, lse_tail, torch.zeros_like(lse_tail)
-                            ).unsqueeze(1)
-                            z_tail_active = torch.where(
-                                has_tail.unsqueeze(1),
-                                z_masked - safe_lse_tail,
-                                torch.full_like(z_masked, float("-inf")),
-                            )
-                            q_cond_tail = z_tail_active.exp()
-                            q_cond_tail.mul_(p_tail.unsqueeze(1))
-                            q.sub_(q_cond_tail)
-                            del z_tail_active, q_cond_tail
-                        q.scatter_(1, idx, q_top - p_top)
-                        d_z.add_(q, alpha=kl_weight * temp * inv_n)
-                        del q, q_top
-                    if z_masked is not None:
-                        del z_masked
+                    if need_grad:
+                        # Exact algebraic Bucket-KL identity:
+                        # For m not in S: dL_kl/dz_m = T * (1 - p_tail / q_tail) * q_m = T * alpha * q_m
+                        # For m in S:     dL_kl/dz_m = T * (q_m - p_m) = T * alpha * q_m + T * ((1 - alpha) * q_m - p_m)
+                        # Reduces T=1 memory from 8 full (m, V) FP32 buffers + 3 exp() to 1 buffer + 1 exp()!
+                        normal_tail = has_tail & (~rare_mask)
+                        q_tail_safe = torch.where(
+                            normal_tail,
+                            log_q_tail.exp().clamp(min=1e-12),
+                            torch.ones_like(log_q_tail),
+                        )
+                        tail_ratio = torch.where(
+                            normal_tail,
+                            p_tail / q_tail_safe,
+                            torch.zeros_like(p_tail),
+                        )
+                        alpha = 1.0 - tail_ratio  # (m,)
+
+                        log_q.exp_()  # in-place q_t (and q_1 when temp == 1.0)
+                        q_top = log_q.gather(1, idx)
+                        if temp == 1.0:
+                            log_q.mul_(((ce_weight + kl_weight * alpha) * inv_n).unsqueeze(1))
+                            head_corr = (kl_weight * inv_n) * (tail_ratio.unsqueeze(1) * q_top - p_top)
+                            log_q.scatter_add_(1, idx, head_corr)
+                            if ce_weight > 0.0:
+                                log_q.scatter_add_(
+                                    1,
+                                    t_tile.unsqueeze(1),
+                                    torch.full((m, 1), -ce_weight * inv_n, device=device, dtype=torch.float32),
+                                )
+                            if has_rare:
+                                assert (
+                                    rare_idx is not None
+                                    and log_q_rare is not None
+                                    and idx_rare is not None
+                                    and z_masked_rare is not None
+                                    and lse_tail_rare is not None
+                                )
+                                d_rare = log_q_rare.exp().mul_((ce_weight + kl_weight) * inv_n)
+                                has_tail_r = has_tail.index_select(0, rare_idx)
+                                p_tail_r = p_tail.index_select(0, rare_idx)
+                                p_top_r = p_top.index_select(0, rare_idx)
+                                safe_lse_r = torch.where(
+                                    has_tail_r, lse_tail_rare, torch.zeros_like(lse_tail_rare)
+                                ).unsqueeze(1)
+                                z_tail_r = torch.where(
+                                    has_tail_r.unsqueeze(1),
+                                    z_masked_rare - safe_lse_r,
+                                    torch.full_like(z_masked_rare, float("-inf")),
+                                )
+                                d_rare.sub_(z_tail_r.exp().mul_((p_tail_r * (kl_weight * inv_n)).unsqueeze(1)))
+                                d_rare.scatter_add_(1, idx_rare, p_top_r * (-kl_weight * inv_n))
+                                if ce_weight > 0.0:
+                                    t_rare = t_tile.index_select(0, rare_idx).unsqueeze(1)
+                                    d_rare.scatter_add_(
+                                        1,
+                                        t_rare,
+                                        torch.full(
+                                            (rare_idx.shape[0], 1),
+                                            -ce_weight * inv_n,
+                                            device=device,
+                                            dtype=torch.float32,
+                                        ),
+                                    )
+                                log_q.index_copy_(0, rare_idx, d_rare)
+                                del d_rare, z_tail_r
+                            d_z = log_q
+                        else:
+                            kl_scale = kl_weight * temp * inv_n
+                            log_q.mul_((kl_scale * alpha).unsqueeze(1))
+                            head_corr = kl_scale * (tail_ratio.unsqueeze(1) * q_top - p_top)
+                            log_q.scatter_add_(1, idx, head_corr)
+                            if has_rare:
+                                assert (
+                                    rare_idx is not None
+                                    and log_q_rare is not None
+                                    and idx_rare is not None
+                                    and z_masked_rare is not None
+                                    and lse_tail_rare is not None
+                                )
+                                d_rare = log_q_rare.exp().mul_(kl_scale)
+                                has_tail_r = has_tail.index_select(0, rare_idx)
+                                p_tail_r = p_tail.index_select(0, rare_idx)
+                                p_top_r = p_top.index_select(0, rare_idx)
+                                safe_lse_r = torch.where(
+                                    has_tail_r, lse_tail_rare, torch.zeros_like(lse_tail_rare)
+                                ).unsqueeze(1)
+                                z_tail_r = torch.where(
+                                    has_tail_r.unsqueeze(1),
+                                    z_masked_rare - safe_lse_r,
+                                    torch.full_like(z_masked_rare, float("-inf")),
+                                )
+                                d_rare.sub_(z_tail_r.exp().mul_((p_tail_r * kl_scale).unsqueeze(1)))
+                                d_rare.scatter_add_(1, idx_rare, p_top_r * (-kl_scale))
+                                log_q.index_copy_(0, rare_idx, d_rare)
+                                del d_rare, z_tail_r
+                            if ce_weight > 0.0:
+                                z.exp_()
+                                z.scatter_add_(
+                                    1,
+                                    t_tile.unsqueeze(1),
+                                    torch.full((m, 1), -1.0, device=device, dtype=torch.float32),
+                                )
+                                log_q.add_(z, alpha=ce_weight * inv_n)
+                            d_z = log_q
+                        del q_top, head_corr
+                    if z_masked_rare is not None:
+                        del z_masked_rare, log_q_rare
 
                 if d_z is not None:
                     d_z_w = d_z.to(w_dtype)
@@ -276,7 +382,10 @@ class _TiledLinearCEBucketKDFn(torch.autograd.Function):
                     if d_w is not None:
                         d_w.add_((d_z_w.t() @ h_w).float())
                     del d_z, d_z_w
-                del z, log_q_1
+                elif need_grad:
+                    if d_h is not None:
+                        d_h[start:end].zero_()
+                del z
 
         ce_mean = ce_sum * inv_n
         kl_mean = kl_sum * inv_n

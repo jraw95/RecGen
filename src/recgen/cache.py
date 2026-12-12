@@ -60,40 +60,39 @@ def _unique_tensors_nbytes(obj: Any) -> int:
     return total
 
 
-@dataclass
 class LayerKVCache:
     """Key-Value cache for a single causal attention layer.
 
-    Uses a geometrically grown static buffer during inference (`not torch.is_grad_enabled()`)
-    to eliminate O(T) `torch.cat` full-history copies per decode step, while using functional
-    `torch.cat` whenever autograd is enabled so frozen-KV / trainable-Q backward never hits
-    in-place version errors.
+    Inference uses geometric storage for global layers and an O(1) ring for
+    windowed layers. Pass rollback_slots=4 before speculative appends. Ordinary
+    caches keep the legacy W-slot allocation and eviction contract. Autograd
+    uses functional concatenation, including trainable queries over frozen KV.
 
     Active slice shapes:
       k, v: (batch, num_kv_heads, seq_len, head_dim)
     """
 
-    k: torch.Tensor | None = None
-    v: torch.Tensor | None = None
-    window_size: int | None = None
-    _total_seen: int = field(default=0, init=False)
-    _k_buf: torch.Tensor | None = field(default=None, init=False, repr=False)
-    _v_buf: torch.Tensor | None = field(default=None, init=False, repr=False)
-    _len: int = field(default=0, init=False)
-    _mode: Literal["empty", "functional", "static"] = field(default="empty", init=False)
-
-    def __post_init__(self) -> None:
+    def __init__(
+        self, k: torch.Tensor | None = None, v: torch.Tensor | None = None,
+        window_size: int | None = None, *, rollback_slots: int = 0,
+    ) -> None:
+        self.window_size = window_size
+        self.reset()
+        self._k, self._v = k, v
+        if rollback_slots not in (0, 4):
+            raise ValueError("rollback_slots must be 0 or 4")
+        self.rollback_slots = rollback_slots
         if self.window_size is not None and (type(self.window_size) is not int or self.window_size < 1):
             raise ValueError("window_size must be a positive integer")
-        if (self.k is None) != (self.v is None):
+        if (self._k is None) != (self._v is None):
             raise ValueError("LayerKVCache requires both k and v to be None or both Tensors.")
-        if self.k is not None and self.v is not None:
-            self._validate_pair(self.k, self.v)
-            self._total_seen = int(self.k.shape[2])
+        if self._k is not None and self._v is not None:
+            self._validate_pair(self._k, self._v)
+            self._total_seen = int(self._k.shape[2])
             if self.window_size is not None and self._total_seen > self.window_size:
-                self.k = self.k[:, :, -self.window_size:].clone()
-                self.v = self.v[:, :, -self.window_size:].clone()
-            self._len = int(self.k.shape[2])
+                self._k = self._k[:, :, -self.window_size:].clone()
+                self._v = self._v[:, :, -self.window_size:].clone()
+            self._len = int(self._k.shape[2])
             self._mode = "functional"
 
     @staticmethod
@@ -111,9 +110,9 @@ class LayerKVCache:
             )
 
     def _validate_against_existing(self, new_k: torch.Tensor) -> None:
-        if self._len <= 0 or self.k is None:
+        if self._k is None:
             return
-        ref = self.k
+        ref = self._k
         if (
             ref.shape[0] != new_k.shape[0]
             or ref.shape[1] != new_k.shape[1]
@@ -121,6 +120,9 @@ class LayerKVCache:
             or ref.dtype != new_k.dtype
             or ref.device != new_k.device
         ):
+            if self._len == 0:  # rewound scratch after a device/dtype change
+                self.reset()
+                return
             raise ValueError(
                 f"KV cache shape/dtype/device mismatch: existing={tuple(ref.shape)}/{ref.dtype}/{ref.device} "
                 f"vs new={tuple(new_k.shape)}/{new_k.dtype}/{new_k.device}"
@@ -134,42 +136,120 @@ class LayerKVCache:
     def cached_len(self) -> int:
         return self._len
 
-    def update(self, new_k: torch.Tensor, new_v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _ordered(self, x: torch.Tensor | None) -> torch.Tensor | None:
+        # Only chronological consumers (e.g. slab prefill) need to linearize a
+        # wrapped ring. Single-query attention can consume the physical order.
+        if x is not None and self._mode == "static" and self.window_size and self.seq_len > self.window_size:
+            head = self.seq_len % self.window_size
+            if head:
+                return x.roll(-head, dims=2)
+        return x
+
+    @property
+    def k(self) -> torch.Tensor | None:
+        return self._ordered(self._k)
+
+    @property
+    def v(self) -> torch.Tensor | None:
+        return self._ordered(self._v)
+
+    def reserve_rollback(self) -> None:
+        """Reserve a four-slot eviction journal once, before speculative writes."""
+        if self.window_size is None or self.rollback_slots:
+            return
+        self.rollback_slots = 4
+        if self._mode == "static":
+            with torch.inference_mode(False), torch.no_grad():
+                for name in ("_k_buf", "_v_buf"):
+                    old = getattr(self, name)
+                    buf = old.new_empty((*old.shape[:2], self.window_size + 4, old.shape[3]))
+                    buf[:, :, :self.window_size].copy_(old)
+                    setattr(self, name, buf)
+                self._refresh_views()
+
+    def _refresh_views(self) -> None:
+        self._k = self._k_buf[:, :, :self._len]
+        self._v = self._v_buf[:, :, :self._len]
+
+    def _write_ring(self, k: torch.Tensor, v: torch.Tensor) -> None:
+        w = self.window_size
+        assert w is not None
+        start = self.seq_len
+        end = start + k.shape[2]
+        if self._k_buf is None:
+            shape = (*k.shape[:2], w + self.rollback_slots, k.shape[3])
+            self._k_buf, self._v_buf = k.new_empty(shape), v.new_empty(shape)
+            self._oldest = start - self._len
+            if self._len:  # switching from functional storage
+                self._copy_ring(self._k, self._v, self._oldest)
+        # Keep the last four evictions in slots [W, W+4). A large slab
+        # can evict some of its own keys, including when W < 4.
+        if self.rollback_slots:
+            for pos in range(max(start, w, end - 4), end):
+                old = pos - w
+                dst = w + old % 4
+                for buf, src in ((self._k_buf, k), (self._v_buf, v)):
+                    value = buf[:, :, old % w] if old < start else src[:, :, old - start]
+                    buf[:, :, dst].copy_(value)
+        self._copy_ring(k, v, start)
+        self._oldest = max(self._oldest, end - w - self.rollback_slots)
+        self._total_seen, self._len = end, min(end, w)
+        self._mode = "static"
+        self._refresh_views()
+
+    def _copy_ring(self, k: torch.Tensor, v: torch.Tensor, start: int) -> None:
+        w = self.window_size
+        n = min(k.shape[2], w)
+        offset = (start + k.shape[2] - n) % w
+        first = min(n, w - offset)
+        for buf, src in ((self._k_buf, k), (self._v_buf, v)):
+            tail = src[:, :, src.shape[2] - n:]
+            buf[:, :, offset:offset + first].copy_(tail[:, :, :first])
+            if n > first:
+                buf[:, :, :n - first].copy_(tail[:, :, first:])
+
+    def update(
+        self, new_k: torch.Tensor, new_v: torch.Tensor, *, ordered: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Append new KV. ordered=False avoids linearizing the physical ring."""
         self._validate_pair(new_k, new_v)
         self._validate_against_existing(new_k)
         s = int(new_k.shape[2])
-
         use_functional = torch.is_grad_enabled() or new_k.requires_grad or new_v.requires_grad
+        if self.window_size is not None and not use_functional:
+            with torch.inference_mode(False), torch.no_grad():
+                self._write_ring(new_k, new_v)
+            return (self.k, self.v) if ordered else (self._k, self._v)
+        if use_functional and self._mode == "static":
+            self._k, self._v = self.k, self.v
         self._total_seen += s
         if self.window_size is not None and self._len + s > self.window_size:
             # Materialize only the retained suffix. A slice of a long prefill would
             # otherwise pin the entire input storage, even with cached_len == W.
             keep = max(0, self.window_size - s)
             if keep:
-                new_k = torch.cat((self.k[:, :, -keep:], new_k), dim=2)
-                new_v = torch.cat((self.v[:, :, -keep:], new_v), dim=2)
+                new_k = torch.cat((self._k[:, :, -keep:], new_k), dim=2)
+                new_v = torch.cat((self._v[:, :, -keep:], new_v), dim=2)
             else:
                 new_k = new_k[:, :, -self.window_size:]
                 new_v = new_v[:, :, -self.window_size:]
-                if use_functional:
-                    new_k, new_v = new_k.clone(), new_v.clone()
+                new_k, new_v = new_k.clone(), new_v.clone()
             self._len = 0
-            s = new_k.shape[2]
         if use_functional:
             # Autograd-safe functional path (also covers trainable Q with frozen K/V).
-            if self.k is None or self._len == 0:
-                self.k = new_k
-                self.v = new_v
+            if self._k is None or self._len == 0:
+                self._k = new_k
+                self._v = new_v
             else:
-                assert self.v is not None
+                assert self._v is not None
                 # Detach static backing references so returning to static mode later never resurrects stale buffers.
-                self.k = torch.cat([self.k, new_k], dim=2)
-                self.v = torch.cat([self.v, new_v], dim=2)
+                self._k = torch.cat([self._k, new_k], dim=2)
+                self._v = torch.cat([self._v, new_v], dim=2)
             self._k_buf = None
             self._v_buf = None
-            self._len = int(self.k.shape[2])
+            self._len = int(self._k.shape[2])
             self._mode = "functional"
-            return self.k, self.v
+            return self._k, self._v
 
         # Zero-copy slice-assigned inference buffer path.
         # Construct and mutate backing buffers under inference_mode(False) so crossing
@@ -181,8 +261,6 @@ class LayerKVCache:
                 bsz, n_kv, _, head_dim = new_k.shape
                 old_cap = 0 if self._k_buf is None else int(self._k_buf.shape[2])
                 new_cap = max(needed, old_cap * 2, s + 64 if s >= 16 else s + 8)
-                if self.window_size is not None:
-                    new_cap = min(new_cap, self.window_size)
                 new_k_buf = torch.empty(
                     (bsz, n_kv, new_cap, head_dim), dtype=new_k.dtype, device=new_k.device
                 )
@@ -193,10 +271,10 @@ class LayerKVCache:
                     if self._k_buf is not None and self._v_buf is not None:
                         new_k_buf[:, :, : self._len, :].copy_(self._k_buf[:, :, : self._len, :])
                         new_v_buf[:, :, : self._len, :].copy_(self._v_buf[:, :, : self._len, :])
-                    elif self.k is not None and self.v is not None:
+                    elif self._k is not None and self._v is not None:
                         # Seed static storage from previous functional history.
-                        new_k_buf[:, :, : self._len, :].copy_(self.k.detach())
-                        new_v_buf[:, :, : self._len, :].copy_(self.v.detach())
+                        new_k_buf[:, :, : self._len, :].copy_(self._k.detach())
+                        new_v_buf[:, :, : self._len, :].copy_(self._v.detach())
                 self._k_buf = new_k_buf
                 self._v_buf = new_v_buf
 
@@ -204,15 +282,15 @@ class LayerKVCache:
             self._k_buf[:, :, self._len : needed, :].copy_(new_k.detach())
             self._v_buf[:, :, self._len : needed, :].copy_(new_v.detach())
             self._len = needed
-            self.k = self._k_buf[:, :, :needed, :]
-            self.v = self._v_buf[:, :, :needed, :]
+            self._k = self._k_buf[:, :, :needed, :]
+            self._v = self._v_buf[:, :, :needed, :]
             self._mode = "static"
-        return self.k, self.v
+        return self._k, self._v
 
     def nbytes(self) -> int:
-        if self.k is None or self.v is None:
+        if self._k is None or self._v is None:
             return 0
-        return int(self.k.numel() * self.k.element_size() + self.v.numel() * self.v.element_size())
+        return int(self._k.numel() * self._k.element_size() + self._v.numel() * self._v.element_size())
 
     def allocated_nbytes(self) -> int:
         if self._k_buf is not None and self._v_buf is not None:
@@ -226,6 +304,8 @@ class LayerKVCache:
         if not 0 <= new_len <= self.seq_len:
             raise ValueError(f"Cannot truncate cache of length {self.seq_len} to {new_len}")
         if 0 < new_len < self.seq_len and self.cached_len < self.seq_len:
+            if self._mode == "static" and max(0, new_len - self.window_size) >= self._oldest:
+                return
             raise ValueError("Cannot roll back a sliding window after its previous keys were evicted")
 
     def truncate(self, new_len: int) -> None:
@@ -235,18 +315,35 @@ class LayerKVCache:
         if new_len == 0:
             self.reset()
             return
-        self.k = self.k[:, :, :new_len]
-        self.v = self.v[:, :, :new_len]
+        if self._mode == "static" and self.window_size:
+            w = self.window_size
+            for pos in range(max(0, new_len - w), min(new_len, self.seq_len - w)):
+                for buf in (self._k_buf, self._v_buf):
+                    buf[:, :, pos % w].copy_(buf[:, :, w + pos % 4])
+            self._len, self._total_seen = min(w, new_len), new_len
+            self._refresh_views()
+            return
+        self._k = self._k[:, :, :new_len]
+        self._v = self._v[:, :, :new_len]
         self._len = self._total_seen = new_len
 
+    def rewind(self) -> None:
+        """Clear local inference history without freeing its backing buffers."""
+        if self._mode != "static":
+            self.reset()
+            return
+        self._oldest = self._len = self._total_seen = 0
+        self._refresh_views()
+
     def reset(self) -> None:
-        self.k = None
-        self.v = None
+        self._oldest = 0
+        self._k = None
+        self._v = None
         self._k_buf = None
         self._v_buf = None
         self._len = 0
         self._total_seen = 0
-        self._mode = "empty"
+        self._mode: Literal["empty", "static", "functional"] = "empty"
 
 
 @dataclass
@@ -262,6 +359,21 @@ class StackKVCache:
     @classmethod
     def empty_from_config(cls, cfg: TransformerBlockConfig) -> "StackKVCache":
         return cls([LayerKVCache(window_size=cfg.window_for_layer(i)) for i in range(cfg.num_layers)])
+
+    def select_prefix(self, rows: torch.Tensor, length: int) -> "StackKVCache":
+        """Compact independent local decoder rows after parallel verification."""
+        selected = StackKVCache([LayerKVCache(window_size=l.window_size) for l in self.layers])
+        if length:
+            for src, dst in zip(self.layers, selected.layers):
+                if src.cached_len != src.seq_len:
+                    raise ValueError("Cannot select an evicted local prefix")
+                dst.update(src.k[:, :, :length].index_select(0, rows),
+                           src.v[:, :, :length].index_select(0, rows))
+        return selected
+
+    def rewind(self) -> None:
+        for layer in self.layers:
+            layer.rewind()
 
     def truncate(self, new_len: int) -> None:
         for layer in self.layers:
@@ -428,3 +540,14 @@ class RecGenKVCache:
             "peak_simultaneous_kv_bytes": self.peak_simultaneous_bytes,
             "global_bytes_per_token": self.global_kv_bytes() / max(total_tokens, 1),
         }
+
+
+@dataclass
+class StaticRecGenKVCache(RecGenKVCache):
+    """Inference cache with four extra slots per sliding layer for speculation."""
+
+    def __post_init__(self) -> None:
+        for cache in self.encoder_caches:
+            if isinstance(cache, StackKVCache):
+                for layer in cache.layers:
+                    layer.reserve_rollback()

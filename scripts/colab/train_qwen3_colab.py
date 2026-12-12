@@ -50,7 +50,12 @@ from recgen.convert import ConversionSpec, convert_from_hf_causal_lm
 from recgen.distill import compute_boundary_matching_loss
 from recgen.layers import LoRALinear, RMSNorm
 from recgen.model import RecGenModel, cosine_distance_loss
-from recgen.tiled_loss import tiled_linear_dense_ce_kd
+from recgen.teacher_cache import (
+    CachedTeacherBatch,
+    CachedTeacherBatchIterator,
+    compute_teacher_topk_and_tail,
+)
+from recgen.tiled_loss import tiled_linear_ce_bucket_kd, tiled_linear_dense_ce_kd
 
 STRIPPED_EMBED_KEYS = frozenset({"enc_embed.weight", "dec_embed.weight", "lm_head.weight"})
 CLEAN_MATH_TYPES = frozenset({"GSM_AnsAug", "MATH_AnsAug"})
@@ -152,6 +157,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Directory to build/cache train_{corpus_row_len}.int32 on the fly.")
     p.add_argument("--local-corpus-file", type=Path, default=None,
                    help="Existing .int32 memmap file of 512- or 2048-token rows for offline/unit runs.")
+    p.add_argument("--teacher-cache-dir", type=Path, default=None,
+                   help="Optional offline Teacher Cache v1/v2/v3 directory to skip online teacher forward.")
+    p.add_argument("--loss-mode", choices=["dense_kl", "topk_bucket_kl"], default="dense_kl",
+                   help="KD loss mode for online distillation ('topk_bucket_kl' uses exact top-K + tail bucket KL).")
+    p.add_argument("--topk-kl", type=int, default=64,
+                   help="Top-K support size when --loss-mode topk_bucket_kl.")
     p.add_argument("--target-tokens", type=int, default=25_000_000)
     p.add_argument("--corpus-row-len", type=int, default=2048)
     p.add_argument("--mix-web", type=float, default=0.65)
@@ -223,6 +234,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--compile-t1", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compile-backbones", action=argparse.BooleanOptionalAction, default=False,
                    help="In-place block-level torch.compile on teacher and student Transformer blocks (preserves state_dict keys).")
+    p.add_argument("--fp8-training", action=argparse.BooleanOptionalAction, default=False,
+                   help="Opt-in torchao FP8 linear training on F^(1)/G^(1) backbone layers only (SM89+/SM90+; keeps bridges/embeds/head in BF16/FP32).")
     p.add_argument("--shared-head", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--amp-dtype", choices=["auto", "bf16", "fp16"], default="auto",
                    help="CUDA autocast dtype: 'auto' picks bf16 on SM80+/ROCm and fp16+GradScaler on Turing T4.")
@@ -270,6 +283,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             p.error("--freeze-backbone-frac and --unfreeze-ramp-frac must be in [0, 1]")
         if a.encoder_sliding_window < 0 or a.mtp_draft_steps < 0:
             p.error("--encoder-sliding-window and --mtp-draft-steps must be >= 0")
+        if a.topk_kl <= 0:
+            p.error("--topk-kl must be > 0")
 
     return a
 
@@ -390,7 +405,8 @@ def iter_chat_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[st
     if items is None:
         items = _stream_json_array_file(_download_cached_json(cache_dir, "alpaca_cleaned"))
 
-    for idx, item in enumerate(items):
+    idx = 0
+    for item in items:
         instr = str(item.get("instruction", "")).strip()
         inp = str(item.get("input", "")).strip()
         out = str(item.get("output", "")).strip()
@@ -398,6 +414,58 @@ def iter_chat_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[st
             continue
         user_msg = f"{instr}\n\n{inp}" if inp else instr
         yield "alpaca_chatml", format_chat_turn(tok, user_msg, out, with_system=(idx % 2 == 0))
+        idx += 1
+
+    # Fallback open chat streams for large (>60M token) corpora once alpaca-cleaned (~10M tok) finishes.
+    try:
+        ultra = _try_load_hf_dataset("HuggingFaceH4/ultrachat_200k", split="train_sft", streaming=True)
+    except Exception:
+        ultra = None
+    if ultra is not None:
+        for item in ultra:
+            msgs = item.get("messages")
+            if not isinstance(msgs, list) or len(msgs) < 2:
+                continue
+            user_msg = ""
+            asst_msg = ""
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role", "")).strip().lower()
+                content = str(m.get("content", "")).strip()
+                if role == "user" and not user_msg and content:
+                    user_msg = content
+                elif role == "assistant" and user_msg and content:
+                    asst_msg = content
+                    break
+            if user_msg and asst_msg:
+                yield "ultrachat_chatml", format_chat_turn(tok, user_msg, asst_msg, with_system=(idx % 2 == 0))
+                idx += 1
+
+    try:
+        orca = _try_load_hf_dataset("Open-Orca/SlimOrca", split="train", streaming=True)
+    except Exception:
+        orca = None
+    if orca is not None:
+        for item in orca:
+            convs = item.get("conversations")
+            if not isinstance(convs, list) or len(convs) < 2:
+                continue
+            user_msg = ""
+            asst_msg = ""
+            for turn in convs:
+                if not isinstance(turn, dict):
+                    continue
+                who = str(turn.get("from", "")).strip().lower()
+                val = str(turn.get("value", "")).strip()
+                if who == "human" and not user_msg and val:
+                    user_msg = val
+                elif who == "gpt" and user_msg and val:
+                    asst_msg = val
+                    break
+            if user_msg and asst_msg:
+                yield "slimorca_chatml", format_chat_turn(tok, user_msg, asst_msg, with_system=(idx % 2 == 0))
+                idx += 1
 
 
 def iter_code_docs(cache_dir: Path, tok: Any | None = None) -> Iterator[tuple[str, str]]:
@@ -1008,6 +1076,54 @@ def convert_student(teacher: nn.Module, a: argparse.Namespace) -> tuple[RecGenMo
     return m, boundary_layer
 
 
+def fp8_backbone_module_filter(mod: nn.Module, fqn: str) -> bool:
+    """Allow FP8 linear conversion ONLY on F^(1)/G^(1) transformer backbone linears (divisible by 16).
+
+    Strictly protects embeddings, lm_head, chunkers, converters, token adapters, MTP drafter,
+    norms, and LoRA adapters in BF16/FP32 for lossless stability.
+    """
+    if not isinstance(mod, nn.Linear):
+        return False
+    if (mod.in_features % 16) != 0 or (mod.out_features % 16) != 0:
+        return False
+    protected_tokens = (
+        "embed",
+        "lm_head",
+        "chunkers",
+        "converters",
+        "dec_token_adapter",
+        "mtp_drafter",
+        "loop_norm",
+        "lora_",
+    )
+    if any(tok in fqn for tok in protected_tokens):
+        return False
+    allowed_prefixes = ("encoders.", "decoders.", "early_token_decoder.", "model.layers.", "layers.")
+    return fqn.startswith(allowed_prefixes) or ".layers." in fqn
+
+
+def apply_fp8_training_to_backbones(m: RecGenModel, device: torch.device) -> int:
+    """Apply opt-in torchao Float8 linear training to F^(1)/G^(1) backbone blocks on SM89+/SM90+."""
+    if device.type != "cuda":
+        raise RuntimeError("--fp8-training requires a CUDA GPU with SM89+ (Ada/Hopper/Blackwell).")
+    if getattr(torch.version, "hip", None) is None:
+        major, minor = torch.cuda.get_device_capability(device)
+        if (major, minor) < (8, 9):
+            raise RuntimeError(
+                f"--fp8-training requires CUDA SM89+ (Ada/Hopper/Blackwell); detected SM{major}{minor}."
+            )
+    try:
+        from torchao.float8 import Float8LinearConfig, convert_to_float8_training  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "--fp8-training requires torchao (`pip install torchao`)."
+        ) from exc
+    eligible = sum(1 for name, mod in m.named_modules() if fp8_backbone_module_filter(mod, name))
+    cfg = Float8LinearConfig.from_recipe_name("rowwise") if hasattr(Float8LinearConfig, "from_recipe_name") else Float8LinearConfig()
+    convert_to_float8_training(m, config=cfg, module_filter_fn=fp8_backbone_module_filter)
+    return eligible
+
+
 def compile_transformer_backbones(m: RecGenModel, teacher: nn.Module) -> int:
     """Apply in-place block-level `torch.compile(dynamic=True)` preserving exact state_dict keys."""
     if not hasattr(nn.Module, "compile"):
@@ -1382,9 +1498,37 @@ def generate_onpolicy_rollouts(
     return full_seq, cont_mask
 
 
+@torch.no_grad()
+def _online_teacher_topk_and_tail(
+    teacher_hiddens: torch.Tensor,
+    teacher_lm_head_weight: torch.Tensor,
+    top_k: int,
+    tile_size: int,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tile-project teacher hiddens to exact top-K IDs, FP16 logprobs, and FP32 log_tail without (N, V) alloc."""
+    n_rows = int(teacher_hiddens.shape[0])
+    w_dtype = teacher_lm_head_weight.dtype
+    step = max(1, int(tile_size))
+    ids_parts: list[torch.Tensor] = []
+    lp_parts: list[torch.Tensor] = []
+    tail_parts: list[torch.Tensor] = []
+    for start in range(0, n_rows, step):
+        end = min(n_rows, start + step)
+        th = teacher_hiddens[start:end]
+        if th.dtype != w_dtype:
+            th = th.to(w_dtype)
+        z_t = F.linear(th, teacher_lm_head_weight)
+        tk_i, tk_lp, lt, _ = compute_teacher_topk_and_tail(z_t, top_k=top_k, temperature=temperature)
+        ids_parts.append(tk_i)
+        lp_parts.append(tk_lp)
+        tail_parts.append(lt)
+    return torch.cat(ids_parts, dim=0), torch.cat(lp_parts, dim=0), torch.cat(tail_parts, dim=0)
+
+
 def train_step(
     m: RecGenModel,
-    teacher: nn.Module,
+    teacher: nn.Module | None,
     opt: torch.optim.Optimizer,
     gold_batches: list[torch.Tensor],
     layer: int,
@@ -1398,15 +1542,19 @@ def train_step(
     onpolicy_micro_bsz: int = 8,
     amp_dtype: torch.dtype = torch.bfloat16,
     scaler: torch.amp.GradScaler | None = None,
+    loss_mode: str = "dense_kl",
+    topk_kl: int = 64,
+    cached_batches: list[CachedTeacherBatch] | None = None,
 ) -> dict[str, Any]:
-    """Run one optimizer step with gradient accumulation and optional on-policy rollout KL."""
+    """Run one optimizer step with gradient accumulation, optional offline teacher cache, and on-policy KL."""
     opt.zero_grad(set_to_none=True)
-    n_accum = len(gold_batches)
+    use_cache = cached_batches is not None and len(cached_batches) > 0
+    n_accum = len(cached_batches) if use_cache else len(gold_batches)  # type: ignore[arg-type]
     has_onpolicy = onpolicy_batch is not None and onpolicy_weight > 0.0
     gold_scale = (1.0 - onpolicy_weight) if has_onpolicy else 1.0
     micro_scale = gold_scale / float(n_accum)
 
-    device = gold_batches[0].device
+    device = cached_batches[0].input_ids.device if use_cache else gold_batches[0].device  # type: ignore[index]
     ce_acc = torch.zeros((), device=device, dtype=torch.float32)
     kl_acc = torch.zeros((), device=device, dtype=torch.float32)
     hid_acc = torch.zeros((), device=device, dtype=torch.float32)
@@ -1414,46 +1562,112 @@ def train_step(
     mtp_acc = torch.zeros((), device=device, dtype=torch.float32)
     gold_loss_acc = torch.zeros((), device=device, dtype=torch.float32)
 
-    for x in gold_batches:
-        with autocast_ctx(x, amp_dtype):
-            target, boundary = teacher_targets(teacher, x, layer)
-            hidden, top, mtp_loss = student_forward_packed(m, x)
-            assert boundary.shape == top.shape, f"boundary {boundary.shape} != top {top.shape}"
-            s = hidden[:, 1:].flatten(0, 1)
-            th = target[:, :-1].flatten(0, 1)
-            dense, ce, kl = tiled_linear_dense_ce_kd(
-                s,
-                m.lm_head.weight,
-                x[:, 1:].reshape(-1),
-                teacher_hiddens=th,
-                teacher_lm_head_weight=teacher.lm_head.weight,
-                kl_weight=1.0,
-                tile_size=tile_size,
-                shared_head=shared_head,
-                compile_t1=compile_t1,
-            )
-            hid = cosine_distance_loss(s, th)
-            bnd = compute_boundary_matching_loss(top, boundary)
-            gold_loss = dense + 0.1 * hid + 0.25 * bnd
-            if mtp_loss is not None and mtp_loss_weight > 0.0:
-                gold_loss = gold_loss + mtp_loss_weight * mtp_loss
-                mtp_acc = mtp_acc + mtp_loss.detach().float() / float(n_accum)
+    if use_cache:
+        assert cached_batches is not None
+        for cb in cached_batches:
+            x = cb.input_ids
+            with autocast_ctx(x, amp_dtype):
+                hidden, top, mtp_loss = student_forward_packed(m, x)
+                s = hidden[:, 1:].flatten(0, 1)
+                tk_ids = cb.topk_ids.flatten(0, 1)
+                tk_lp = cb.topk_logprobs.flatten(0, 1)
+                l_tail = cb.log_tail.flatten(0, 1)
+                kd_temp = float(cb.temperature) if cb.temperature is not None else 1.0
+                comb, ce, kl = tiled_linear_ce_bucket_kd(
+                    s,
+                    m.lm_head.weight,
+                    x[:, 1:].reshape(-1),
+                    topk_ids=tk_ids,
+                    topk_logprobs=tk_lp,
+                    log_tail=l_tail,
+                    ce_weight=1.0,
+                    kl_weight=1.0,
+                    temperature=kd_temp,
+                    tile_size=tile_size,
+                )
+                hid = torch.zeros((), device=device, dtype=torch.float32)
+                if cb.boundary_hiddens is not None:
+                    assert cb.boundary_hiddens.shape == top.shape, (
+                        f"cached boundary {cb.boundary_hiddens.shape} != top {top.shape}"
+                    )
+                    bnd = compute_boundary_matching_loss(top, cb.boundary_hiddens.to(top.dtype))
+                else:
+                    bnd = torch.zeros((), device=device, dtype=torch.float32)
+                gold_loss = comb + 0.25 * bnd
+                if mtp_loss is not None and mtp_loss_weight > 0.0:
+                    gold_loss = gold_loss + mtp_loss_weight * mtp_loss
+                    mtp_acc = mtp_acc + mtp_loss.detach().float() / float(n_accum)
 
-        scaled_gold = gold_loss * micro_scale
-        if scaler is not None and scaler.is_enabled():
-            scaler.scale(scaled_gold).backward()
-        else:
-            scaled_gold.backward()
-        gold_loss_acc = gold_loss_acc + gold_loss.detach().float() / float(n_accum)
-        ce_acc = ce_acc + ce.float() / float(n_accum)
-        kl_acc = kl_acc + kl.float() / float(n_accum)
-        hid_acc = hid_acc + hid.detach().float() / float(n_accum)
-        bnd_acc = bnd_acc + bnd.detach().float() / float(n_accum)
+            scaled_gold = gold_loss * micro_scale
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(scaled_gold).backward()
+            else:
+                scaled_gold.backward()
+            gold_loss_acc = gold_loss_acc + gold_loss.detach().float() / float(n_accum)
+            ce_acc = ce_acc + ce.float() / float(n_accum)
+            kl_acc = kl_acc + kl.float() / float(n_accum)
+            hid_acc = hid_acc + hid.detach().float() / float(n_accum)
+            bnd_acc = bnd_acc + bnd.detach().float() / float(n_accum)
+    else:
+        assert teacher is not None, "Online training requires a teacher module when cached_batches is None."
+        for x in gold_batches:
+            with autocast_ctx(x, amp_dtype):
+                target, boundary = teacher_targets(teacher, x, layer)
+                hidden, top, mtp_loss = student_forward_packed(m, x)
+                assert boundary.shape == top.shape, f"boundary {boundary.shape} != top {top.shape}"
+                s = hidden[:, 1:].flatten(0, 1)
+                th = target[:, :-1].flatten(0, 1)
+                if loss_mode == "topk_bucket_kl":
+                    tk_ids, tk_lp, l_tail = _online_teacher_topk_and_tail(
+                        th, teacher.lm_head.weight, top_k=topk_kl, tile_size=tile_size, temperature=1.0
+                    )
+                    dense, ce, kl = tiled_linear_ce_bucket_kd(
+                        s,
+                        m.lm_head.weight,
+                        x[:, 1:].reshape(-1),
+                        topk_ids=tk_ids,
+                        topk_logprobs=tk_lp,
+                        log_tail=l_tail,
+                        ce_weight=1.0,
+                        kl_weight=1.0,
+                        temperature=1.0,
+                        tile_size=tile_size,
+                    )
+                else:
+                    dense, ce, kl = tiled_linear_dense_ce_kd(
+                        s,
+                        m.lm_head.weight,
+                        x[:, 1:].reshape(-1),
+                        teacher_hiddens=th,
+                        teacher_lm_head_weight=teacher.lm_head.weight,
+                        kl_weight=1.0,
+                        tile_size=tile_size,
+                        shared_head=shared_head,
+                        compile_t1=compile_t1,
+                    )
+                hid = cosine_distance_loss(s, th)
+                bnd = compute_boundary_matching_loss(top, boundary)
+                gold_loss = dense + 0.1 * hid + 0.25 * bnd
+                if mtp_loss is not None and mtp_loss_weight > 0.0:
+                    gold_loss = gold_loss + mtp_loss_weight * mtp_loss
+                    mtp_acc = mtp_acc + mtp_loss.detach().float() / float(n_accum)
+
+            scaled_gold = gold_loss * micro_scale
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(scaled_gold).backward()
+            else:
+                scaled_gold.backward()
+            gold_loss_acc = gold_loss_acc + gold_loss.detach().float() / float(n_accum)
+            ce_acc = ce_acc + ce.float() / float(n_accum)
+            kl_acc = kl_acc + kl.float() / float(n_accum)
+            hid_acc = hid_acc + hid.detach().float() / float(n_accum)
+            bnd_acc = bnd_acc + bnd.detach().float() / float(n_accum)
 
     onpolicy_kl = torch.zeros((), device=device, dtype=torch.float32)
     onpolicy_tokens = 0
     if has_onpolicy:
         assert onpolicy_batch is not None
+        assert teacher is not None, "On-policy rollout KL requires an online teacher module."
         roll_seq, cont_mask, p_len = onpolicy_batch
         onpolicy_tokens = int(cont_mask.sum().item())
         if onpolicy_tokens > 0:
@@ -1668,19 +1882,20 @@ def resolve_stage_schedule(
 
 def run_training(
     m: RecGenModel,
-    teacher: nn.Module,
+    teacher: nn.Module | None,
     boundary_layer: int,
-    stream: FlexStream,
+    stream: FlexStream | None,
     prompt_stream: FlexStream | None,
     tok: Any,
     datasets: dict[str, np.ndarray],
     a: argparse.Namespace,
     device: torch.device,
+    cache_iter: CachedTeacherBatchIterator | None = None,
 ) -> dict[str, Any]:
     start = time.monotonic()
     a.output_dir.mkdir(parents=True, exist_ok=True)
     opt, backbone_params = build_optimizer(m, a)
-    shared_head = verify_shared_head(m, teacher, a.shared_head)
+    shared_head = verify_shared_head(m, teacher, a.shared_head) if teacher is not None else False
     amp_dtype = resolve_amp_dtype(device, getattr(a, "amp_dtype", "auto"))
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
 
@@ -1727,24 +1942,39 @@ def run_training(
     while step < a.total_steps and time.monotonic() < deadline:
         tick = time.monotonic()
 
-        # Stage 1 -> Stage 2 transition
-        in_stage2 = stage2_enabled and step >= stage2_start_step
-        active_seq = a.stage2_seq_len if in_stage2 else a.seq_len
+        # Stage 1 -> Stage 2 transition (online FlexStream mode only; offline cache uses fixed shard seq_len)
+        in_stage2 = (cache_iter is None) and stage2_enabled and step >= stage2_start_step
+        active_seq = (
+            cache_iter.seq_len
+            if cache_iter is not None
+            else (a.stage2_seq_len if in_stage2 else a.seq_len)
+        )
         active_bsz = s2_micro if in_stage2 else a.batch_size
         active_accum = s2_accum if in_stage2 else a.grad_accum
-        if stream.seq_len != active_seq:
-            stream.set_seq_len(active_seq)
-            print(
-                f"[train] entering Stage 2 at step={step}: seq_len={active_seq}, "
-                f"micro_bsz={active_bsz}, grad_accum={active_accum}, "
-                f"tokens/step={active_bsz * active_accum * active_seq}",
-                flush=True,
-            )
+        if cache_iter is None:
+            assert stream is not None
+            if stream.seq_len != active_seq:
+                stream.set_seq_len(active_seq)
+                print(
+                    f"[train] entering Stage 2 at step={step}: seq_len={active_seq}, "
+                    f"micro_bsz={active_bsz}, grad_accum={active_accum}, "
+                    f"tokens/step={active_bsz * active_accum * active_seq}",
+                    flush=True,
+                )
 
         lrs, backbone_frozen = apply_lr_and_unfreeze_schedule(opt, step, a.total_steps, a, backbone_params)
 
-        gold_batches = [stream.batch(active_bsz, device) for _ in range(active_accum)]
-        step_tokens = sum(int(b.numel()) for b in gold_batches)
+        if cache_iter is not None:
+            cached_batches: list[CachedTeacherBatch] | None = [
+                next(cache_iter).to(device) for _ in range(active_accum)
+            ]
+            gold_batches: list[torch.Tensor] = []
+            step_tokens = sum(int(cb.input_ids.numel()) for cb in cached_batches)
+        else:
+            assert stream is not None
+            cached_batches = None
+            gold_batches = [stream.batch(active_bsz, device) for _ in range(active_accum)]
+            step_tokens = sum(int(b.numel()) for b in gold_batches)
 
         # On-policy loop-killer rollout
         onpolicy_batch = None
@@ -1796,6 +2026,9 @@ def run_training(
             onpolicy_micro_bsz=max(1, active_bsz),
             amp_dtype=amp_dtype,
             scaler=scaler,
+            loss_mode=getattr(a, "loss_mode", "dense_kl"),
+            topk_kl=int(getattr(a, "topk_kl", 64)),
+            cached_batches=cached_batches,
         )
         if device.type == "cuda":
             torch.cuda.synchronize()
@@ -2019,7 +2252,24 @@ def main(argv: list[str] | None = None) -> None:
     tok = load_hf_tokenizer(a.model_id, trust_remote_code=a.trust_remote_code)
 
     # Resolve corpus path
-    if a.local_corpus_file is not None:
+    cache_iter: CachedTeacherBatchIterator | None = None
+    if getattr(a, "teacher_cache_dir", None) is not None:
+        cache_iter = CachedTeacherBatchIterator(
+            a.teacher_cache_dir,
+            batch_size=a.batch_size,
+            shuffle=True,
+            seed=a.seed,
+            verify_digests=False,
+        )
+        corpus_path = Path(a.teacher_cache_dir) / "input_ids.int32"
+        row_len = cache_iter.seq_len
+        print(
+            f"[cache] using offline Teacher Cache v{cache_iter.schema_version} at {a.teacher_cache_dir} "
+            f"({cache_iter.num_sequences:,} x {cache_iter.seq_len}, K={cache_iter.top_k}, "
+            f"ids={cache_iter._topk_ids_encoding}, lp={cache_iter._topk_lp_dtype}, bnd={cache_iter._boundary_dtype})",
+            flush=True,
+        )
+    elif a.local_corpus_file is not None:
         corpus_path = a.local_corpus_file
         if not corpus_path.exists():
             raise FileNotFoundError(f"--local-corpus-file not found: {corpus_path}")
@@ -2057,9 +2307,9 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError(f"--stage2-seq-len ({a.stage2_seq_len}) exceeds corpus row length ({row_len})")
 
     datasets = load_eval_datasets(a, tok, corpus_path, row_len)
-    stream = FlexStream(corpus_path, row_len=row_len, seq_len=a.seq_len, seed=a.seed)
+    stream = None if cache_iter is not None else FlexStream(corpus_path, row_len=row_len, seq_len=a.seq_len, seed=a.seed)
     prompt_stream = (
-        FlexStream(corpus_path, row_len=row_len, seq_len=a.seq_len, seed=a.seed + 777)
+        FlexStream(corpus_path, row_len=row_len, seq_len=(cache_iter.seq_len if cache_iter is not None else a.seq_len), seed=a.seed + 777)
         if a.onpolicy_frac > 0.0
         else None
     )
@@ -2075,14 +2325,29 @@ def main(argv: list[str] | None = None) -> None:
 
     model, boundary_layer = convert_student(teacher, a)
     if a.init_from_ckpt is None or a.recalibrate:
-        cal_bsz = min(8, len(stream.data))
-        cal_x = stream.batch(cal_bsz, device)
+        if cache_iter is not None:
+            cal_x = next(cache_iter).input_ids[: min(8, cache_iter.batch_size)].to(device)
+            cache_iter.cursor = 0
+        else:
+            assert stream is not None
+            cal_bsz = min(8, len(stream.data))
+            cal_x = stream.batch(cal_bsz, device)
         calibrate_student(model, teacher, cal_x, boundary_layer, amp_dtype=teacher_dtype)
+    if cache_iter is not None and a.onpolicy_frac == 0.0 and not getattr(a, "alias_frozen_weights", False):
+        # Offline cache with no online rollouts: free the full teacher model from VRAM!
+        del teacher
+        teacher = None
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    if getattr(a, "fp8_training", False):
+        n_fp8 = apply_fp8_training_to_backbones(model, device)
+        print(f"[fp8] enabled torchao Float8 linear training on {n_fp8} backbone linears", flush=True)
     if getattr(a, "compile_backbones", False) and device.type == "cuda":
-        n_comp = compile_transformer_backbones(model, teacher)
+        n_comp = compile_transformer_backbones(model, teacher) if teacher is not None else compile_transformer_backbones(model, nn.Module())
         print(f"[compile] enabled block-level torch.compile(dynamic=True) on {n_comp} blocks", flush=True)
 
-    run_training(model, teacher, boundary_layer, stream, prompt_stream, tok, datasets, a, device)
+    run_training(model, teacher, boundary_layer, stream, prompt_stream, tok, datasets, a, device, cache_iter=cache_iter)
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()

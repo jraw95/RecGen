@@ -10,8 +10,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from recgen.cache import RecGenKVCache, StackKVCache
+from recgen.cache import RecGenKVCache, StackKVCache, StaticRecGenKVCache
 from recgen.config import RecGenConfig, TransformerBlockConfig
+from recgen.recall import ExactMemoryStore
+from recgen.sparse_attn import QuantizedSparseLayerKVCache
 from recgen.layers import (
     CausalTransformerStack,
     ContextChunker,
@@ -164,7 +166,7 @@ def _verify_speculative_drafts(
     temperature: float,
     top_k: int | None,
     top_p: float | None,
-) -> tuple[torch.Tensor, list[int]]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact Leviathan et al. (2023) speculative rejection sampling (KL = 0.0).
 
     Args:
@@ -173,51 +175,31 @@ def _verify_speculative_drafts(
         draft_probs: (bsz, K, V) FP32 draft probabilities when temperature > 0.0, else None.
     Returns:
         verified_tokens: (bsz, K + 1) long tensor with valid entries at 0..accepted_counts[b].
-        accepted_counts: list[int] of length bsz with values in [0, K].
+        accepted_counts: device tensor of length bsz with values in [0, K].
     """
     bsz, k_steps = draft_tokens.shape
-    verified = torch.full((bsz, k_steps + 1), -1, dtype=torch.long, device=draft_tokens.device)
-    accepted_counts: list[int] = []
-
+    columns = torch.arange(k_steps + 1, device=draft_tokens.device)
     if temperature <= 0.0:
-        target_ids = target_logits.float().argmax(dim=-1)
-        for b in range(bsz):
-            a = 0
-            for m in range(k_steps):
-                if int(draft_tokens[b, m].item()) == int(target_ids[b, m].item()):
-                    verified[b, m] = draft_tokens[b, m]
-                    a += 1
-                else:
-                    verified[b, m] = target_ids[b, m]
-                    break
-            if a == k_steps:
-                verified[b, k_steps] = target_ids[b, k_steps]
-            accepted_counts.append(a)
-        return verified, accepted_counts
+        targets = target_logits.argmax(dim=-1)
+        accepted = (draft_tokens == targets[:, :-1]).cumprod(dim=1).sum(dim=1)
+        return targets.masked_fill(columns > accepted[:, None], -1), accepted
 
     assert draft_probs is not None
-    target_probs = _logits_to_probs(target_logits, temperature=temperature, top_k=top_k, top_p=top_p)
-    u = torch.rand((bsz, k_steps), device=draft_tokens.device, dtype=torch.float32)
-    for b in range(bsz):
-        a = 0
-        for m in range(k_steps):
-            tok = int(draft_tokens[b, m].item())
-            p_tok = float(target_probs[b, m, tok].item())
-            q_tok = float(draft_probs[b, m, tok].item())
-            accept_prob = 1.0 if p_tok >= q_tok else (p_tok / max(q_tok, 1e-12))
-            if float(u[b, m].item()) < accept_prob:
-                verified[b, m] = draft_tokens[b, m]
-                a += 1
-            else:
-                res = torch.clamp(target_probs[b, m] - draft_probs[b, m], min=0.0)
-                res_sum = float(res.sum().item())
-                res_probs = (res / res_sum) if res_sum > 1e-12 else target_probs[b, m]
-                verified[b, m] = torch.multinomial(res_probs, num_samples=1).squeeze(0)
-                break
-        if a == k_steps:
-            verified[b, k_steps] = torch.multinomial(target_probs[b, k_steps], num_samples=1).squeeze(0)
-        accepted_counts.append(a)
-    return verified, accepted_counts
+    p = _logits_to_probs(target_logits, temperature, top_k, top_p)
+    p_tok = p[:, :-1].gather(2, draft_tokens.unsqueeze(-1)).squeeze(-1)
+    q_tok = draft_probs.gather(2, draft_tokens.unsqueeze(-1)).squeeze(-1)
+    accept = (p_tok >= q_tok) | (torch.rand_like(p_tok) * q_tok < p_tok)
+    counts = accept.cumprod(dim=1).sum(dim=1)
+    rows = torch.arange(bsz, device=draft_tokens.device)
+    # Only the first rejection needs a residual draw. For all-accepted
+    # rows draw the bonus token directly from the target.
+    weights = p[rows, counts]
+    if k_steps:
+        residual = (weights - draft_probs[rows, counts.clamp_max(k_steps - 1)]).clamp_min_(0)
+        weights = torch.where((counts < k_steps)[:, None], residual, weights)
+    bonus = torch.multinomial(weights, 1)
+    out = torch.cat((draft_tokens, bonus), dim=1).scatter_(1, counts[:, None], bonus)
+    return out.masked_fill_(columns > counts[:, None], -1), counts
 
 
 @dataclass
@@ -258,6 +240,34 @@ class RecGenGenerationState:
     mtp_accepted_tokens: int = 0
     mtp_verify_passes: int = 0
     extra: dict[str, object] = field(default_factory=dict)
+
+    local_kv: StackKVCache | None = None
+    early_kv: StackKVCache | None = None
+    latent_kv: dict[int, StackKVCache] = field(default_factory=dict)
+
+    memory_stores: list[ExactMemoryStore] | None = None
+    recall_tokens: torch.Tensor | None = None
+
+    def archive_block(self, tokens: torch.Tensor) -> None:
+        if self.memory_stores is not None:
+            for store, row in zip(self.memory_stores, tokens.tolist()):
+                store.append(row)
+        self.recall_tokens = None
+
+    def inject_recall(self, query, top_k: int = 4, span_size: int = 16) -> bool:
+        """Queue matching spans for one local block. Never pad with invented IDs."""
+        if self.memory_stores is None:
+            raise ValueError("prefill with archive=True to enable retrieval")
+        hits = [store.retrieve(query, top_k, span_size) for store in self.memory_stores]
+        self.recall_tokens = None
+        if not all(hits):
+            return False
+        rows = [torch.cat(parts) for parts in hits]
+        width = min(row.numel() for row in rows)
+        self.recall_tokens = torch.stack([row[:width] for row in rows]).to(
+            device=self.current_top_state.device, dtype=torch.long
+        )
+        return True
 
     def reset_eos_state(self) -> None:
         """Explicitly clear per-row EOS completion state (e.g. for a fresh multi-turn continuation)."""
@@ -544,7 +554,7 @@ class RecGenModel(nn.Module):
             calibrated["dec_token_adapter_norm_gain"] = safe_boundary_rms
         return calibrated
 
-    def _create_kv_cache(self, mode: Literal["recgen", "hiergen"] = "recgen") -> RecGenKVCache:
+    def _create_kv_cache(self, mode: Literal["recgen", "hiergen"] = "recgen", *, speculative: bool = False) -> RecGenKVCache:
         """Create per-encoder caches via each encoder's `create_cache()` (supports hybrid adapters)."""
         enc_caches = []
         for idx, enc in enumerate(self.encoders):
@@ -552,7 +562,8 @@ class RecGenModel(nn.Module):
                 enc_caches.append(enc.create_cache())
             else:
                 enc_caches.append(StackKVCache.empty_from_config(self.config.encoders[idx]))
-        return RecGenKVCache.create(
+        cls = StaticRecGenKVCache if speculative else RecGenKVCache
+        return cls.create(
             tuple(e.num_layers for e in self.config.encoders),
             mode=mode,
             encoder_caches=enc_caches,
@@ -682,6 +693,7 @@ class RecGenModel(nn.Module):
         lvl_idx: int,
         cond_latents: torch.Tensor,
         kv_cache: RecGenKVCache | None = None,
+        state: RecGenGenerationState | None = None,
     ) -> torch.Tensor:
         """Run latent decoder D^(l) (l = lvl_idx + 1 >= 2) using exact autoregressive Eq. (6).
 
@@ -700,7 +712,13 @@ class RecGenModel(nn.Module):
         # Exact Eq. (6): autoregressive local rollout for C_l steps.
         # During training with autograd we avoid in-place cache mutation overhead when not needed,
         # OR use local functional KV cache (which is fully differentiable in PyTorch!).
-        local_kv = decoder.create_cache()
+        local_kv = state.latent_kv.get(lvl_idx) if state is not None else None
+        if local_kv is None:
+            local_kv = decoder.create_cache()
+            if state is not None:
+                state.latent_kv[lvl_idx] = local_kv
+        elif local_kv.seq_len:
+            local_kv.rewind()
         out, local_kv = decoder(prefix, past_kv=local_kv, use_cache=True)
         assert local_kv is not None
         if kv_cache is not None:
@@ -717,8 +735,7 @@ class RecGenModel(nn.Module):
             step_vec = out[:, -1:, :]
             outputs.append(step_vec)
 
-        # Immediately discard chunk-local KV cache at chunk boundary.
-        local_kv.reset()
+        local_kv.rewind()
         if kv_cache is not None:
             kv_cache.clear_local_bytes()
 
@@ -782,9 +799,23 @@ class RecGenModel(nn.Module):
             dec_in = prefix
 
         decoder: CausalTransformerStack = self.decoders[0]  # type: ignore[assignment]
-        out, _ = decoder(dec_in, use_cache=False)
+        # With no overlap the last prefix row predicts y_0 and must survive.
         start_pos = r_1 + w - 1
-        token_hiddens = out[:, start_pos : start_pos + c_1, :]  # (bsz * num_chunks, C_1, D_dec_0)
+        # CPU GEMMs may change accumulation order when the row count
+        # shrinks. Consecutive RMSNorm derivatives at a zero-initialized
+        # overlap can amplify even one ULP. Preserve the original geometry
+        # at this singular boundary until the overlap is initialized.
+        preserve_shape = (
+            w and initial_overlap_tokens is None and torch.is_grad_enabled()
+            and dec_in.device.type == "cpu" and self.early_token_decoder is not None
+            and not self.start_overlap_embed.detach().count_nonzero()
+        )
+        trim = slice(start_pos, None)
+        if preserve_shape:
+            full, _ = decoder(dec_in, use_cache=False)
+            token_hiddens = full[:, trim]
+        else:
+            token_hiddens, _ = decoder(dec_in, use_cache=False, query_slice=trim)
         return token_hiddens.reshape(bsz, num_chunks * c_1, -1)
 
     def _decode_top_down_all_levels(
@@ -1294,18 +1325,37 @@ class RecGenModel(nn.Module):
         self,
         input_ids: torch.Tensor,
         mode: Literal["recgen", "hiergen"] = "recgen",
+        *,
+        slab_blocks: int = 512,
+        speculative: bool = False,
+        sparse_top_k: int | None = None,
+        archive: bool = False,
     ) -> RecGenGenerationState:
         """One-time hierarchical prefill on an arbitrary-length prompt.
 
         In `recgen` mode, encoder KV caches for levels 1..L-1 are immediately discarded so ONLY
         KV^(L) persists on device during generation.
+
+        Set speculative=True to reserve rollback space up front, archive=True
+        to index committed blocks on the host, or sparse_top_k to opt into
+        approximate int4 global attention in the first encoder.
         """
         bsz, prompt_len = input_ids.shape
         B = self.meta_block_size
         full_blocks = prompt_len // B
         full_len = full_blocks * B
 
-        kv = self._create_kv_cache(mode=mode)
+        if slab_blocks <= 0:
+            raise ValueError("slab_blocks must be positive")
+        kv = self._create_kv_cache(mode=mode, speculative=speculative)
+        if sparse_top_k is not None:
+            stack = kv.encoder_caches[0]
+            if speculative or not isinstance(stack, StackKVCache):
+                raise ValueError("sparse KV needs a native, non-speculative encoder")
+            stack.layers = [
+                QuantizedSparseLayerKVCache(top_k=sparse_top_k) if layer.window_size is None else layer
+                for layer in stack.layers
+            ]
         start = self.start_latent.view(1, -1).expand(bsz, -1).clone()
         use_taps = len(self.config.encoder_tap_layers) > 0
 
@@ -1315,35 +1365,21 @@ class RecGenModel(nn.Module):
             current_top_state=start,
             total_tokens_seen=full_len,
             trailing_tokens=input_ids[:, full_len:].clone(),
+            memory_stores=([ExactMemoryStore(row) for row in input_ids[:, :full_len].tolist()]
+                           if archive else None),
             last_top_taps=([start.clone() for _ in self.config.encoder_tap_layers] if use_taps else None),
         )
 
         if full_blocks > 0:
-            # Chunk long sliding-window prefills so the causal window mask stays tiny (O(chunk * (chunk + W)))
-            # rather than materializing a dense O(full_blocks^2) boolean mask at 32K/64K context.
-            sw = self.config.encoders[-1].sliding_window
-            if self.num_levels == 1 and sw is not None and full_blocks > 512:
-                chunk_tokens = 512 * B
-                enc_states = None
-                top_taps = None
-                for pos in range(0, full_len, chunk_tokens):
-                    enc_states, top_taps = self._encode_blocks(
-                        input_ids[:, pos : min(full_len, pos + chunk_tokens)],
-                        kv_cache=kv,
-                        use_cache=True,
-                        cache_top_only=(mode == "recgen"),
-                        state_counter=state,
-                        return_top_taps=True,
-                    )
-                assert enc_states is not None
-            else:
+            # Slab boundaries must align to the coarsest block. Lower
+            # levels need their history until the last slab has been encoded.
+            chunk_tokens = slab_blocks * B
+            for pos in range(0, full_len, chunk_tokens):
                 enc_states, top_taps = self._encode_blocks(
-                    input_ids[:, :full_len],
-                    kv_cache=kv,
-                    use_cache=True,
-                    cache_top_only=(mode == "recgen"),
-                    state_counter=state,
-                    return_top_taps=True,
+                    input_ids[:, pos:min(full_len, pos + chunk_tokens)],
+                    kv_cache=kv, use_cache=True,
+                    cache_top_only=(mode == "recgen" and full_len <= chunk_tokens),
+                    state_counter=state, return_top_taps=True,
                 )
             state.current_top_state = enc_states[-1][:, -1, :].clone()
             if use_taps and top_taps is not None:
@@ -1360,6 +1396,24 @@ class RecGenModel(nn.Module):
 
         return state
 
+    def _local_scratch(self, state: RecGenGenerationState | None):
+        local = state.local_kv if state is not None else None
+        early = state.early_kv if state is not None else None
+        if local is None:
+            # Keep all local inputs addressable for arbitrary per-row prefix
+            # selection. Attention still applies each layer's configured band.
+            local = StackKVCache.empty(self.decoders[0].cfg.num_layers)
+            if self.early_token_decoder is not None:
+                early = StackKVCache.empty(self.early_token_decoder.cfg.num_layers)
+            if state is not None:
+                state.local_kv, state.early_kv = local, early
+        elif local.seq_len or (early is not None and early.seq_len):
+            # Retry following an interrupted decode.
+            local.rewind()
+            if early is not None:
+                early.rewind()
+        return local, early
+
     @torch.no_grad()
     def _top_down_meta_block_generate(
         self,
@@ -1375,6 +1429,7 @@ class RecGenModel(nn.Module):
         last_committed_tokens: torch.Tensor | None = None,
         top_taps: list[torch.Tensor] | None = None,
         return_logits: bool = True,
+        state: RecGenGenerationState | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Run TopDownMetaBlock(X_cur^(L)) with chunk-parallel bounded local attention.
 
@@ -1400,7 +1455,7 @@ class RecGenModel(nn.Module):
         cur = top_state.unsqueeze(1)  # (batch, 1, D_L)
         bottleneck_recon: torch.Tensor | None = None
         for lvl_idx in range(L - 1, 0, -1):
-            cur = self._decode_latent_level(lvl_idx, cur, kv_cache=kv_cache)
+            cur = self._decode_latent_level(lvl_idx, cur, kv_cache=kv_cache, state=state)
             if lvl_idx == L - 1:
                 bottleneck_recon = cur  # (batch, C_L, D_{L-1})
 
@@ -1413,8 +1468,15 @@ class RecGenModel(nn.Module):
             prefix = self.converters[0](flat_cond)  # (batch * num_token_chunks, R_1, D_dec_0)
 
         dec1: CausalTransformerStack = self.decoders[0]  # type: ignore[assignment]
-        local_kv = dec1.create_cache()
-        early_kv = self.early_token_decoder.create_cache() if self.early_token_decoder is not None else None
+        local_kv, early_kv = self._local_scratch(state)
+
+        if state is not None and state.recall_tokens is not None:
+            if L != 1:
+                raise ValueError("local verbatim injection requires L=1")
+            recall = self.dec_embed(state.recall_tokens)
+            if self.early_token_decoder is not None:
+                recall, early_kv = self.early_token_decoder(recall, past_kv=early_kv, use_cache=True)
+            prefix = torch.cat((prefix, self.dec_token_adapter(recall)), dim=1)
 
         # Step 0: process converter prefix U^(1) (and overlap tokens if w > 0) for all chunks in parallel.
         if w > 0:
@@ -1504,9 +1566,9 @@ class RecGenModel(nn.Module):
                     chunk_logits.append(step_logits_cur)
 
         # Immediately discard chunk-local KV cache at chunk boundary!
-        local_kv.reset()
+        local_kv.rewind()
         if early_kv is not None:
-            early_kv.reset()
+            early_kv.rewind()
         kv_cache.clear_local_bytes()
 
         tokens = torch.cat(sampled_chunks, dim=1).reshape(bsz, B)
@@ -1551,6 +1613,7 @@ class RecGenModel(nn.Module):
         if w > 0:
             state.last_committed_tokens = tokens[:, -w:].clone()
         state.total_tokens_seen += self.meta_block_size
+        state.archive_block(tokens)
         state.meta_blocks_decoded += 1
         state.recgen_updates += 1
 
@@ -1572,6 +1635,7 @@ class RecGenModel(nn.Module):
         if w > 0:
             state.last_committed_tokens = tokens[:, -w:].clone()
         state.total_tokens_seen += self.meta_block_size
+        state.archive_block(tokens)
         state.meta_blocks_decoded += 1
         state.hiergen_updates += 1
 
@@ -1607,8 +1671,7 @@ class RecGenModel(nn.Module):
             prefix = self.converters[0](state.current_top_state)  # (bsz, R, D_dec_0)
 
         dec1: CausalTransformerStack = self.decoders[0]  # type: ignore[assignment]
-        local_kv = dec1.create_cache()
-        early_kv = self.early_token_decoder.create_cache() if self.early_token_decoder is not None else None
+        local_kv, early_kv = self._local_scratch(state)
 
         tokens = torch.empty((bsz, C), dtype=torch.long, device=device)
         need_hiddens = (not self.config.grounded_l1_recgen) or return_logits
@@ -1618,33 +1681,65 @@ class RecGenModel(nn.Module):
             if return_logits
             else None
         )
-        finalized_end = [0] * bsz
 
-        def _finish_sequential(start_j: int) -> None:
-            nonlocal local_kv, early_kv
+        def _finish_sequential(start_j: int, rows: torch.Tensor | None = None) -> None:
+            if start_j >= C:
+                return
+            # The cache contains the prefix and all inputs *before* the
+            # replacement/bonus token. Never feed an unverified draft back.
+            length = R + w + start_j - 1
+            if rows is None:
+                local, early = local_kv, early_kv
+                local.truncate(length)
+                if early is not None:
+                    if length > R:
+                        early.truncate(length - R)
+                    else:
+                        early.rewind()
+                rows = slice(None)
+            else:
+                local = local_kv.select_prefix(rows, length)
+                early = early_kv.select_prefix(rows, length - R) if early_kv is not None else None
             for j in range(start_j, C):
-                prev_tok = tokens[:, j - 1]
-                tok_e = self.dec_embed(prev_tok).unsqueeze(1)
+                tok_e = self.dec_embed(tokens[rows, j - 1]).unsqueeze(1)
                 if self.early_token_decoder is not None:
-                    tok_e, early_kv = self.early_token_decoder(tok_e, past_kv=early_kv, use_cache=True)
-                tok_emb = self.dec_token_adapter(tok_e)
-                step_out, local_kv = dec1(tok_emb, past_kv=local_kv, use_cache=True)
-                assert local_kv is not None
-                state.kv_cache.record_local_bytes(
-                    local_kv.nbytes() + (early_kv.nbytes() if early_kv is not None else 0)
-                )
-                h_j = step_out[:, -1, :]
+                    tok_e, early = self.early_token_decoder(tok_e, past_kv=early, use_cache=True)
+                step_out, local = dec1(self.dec_token_adapter(tok_e), past_kv=local, use_cache=True)
+                state.kv_cache.record_local_bytes(local.nbytes() + (early.nbytes() if early else 0))
+                h_j = step_out[:, -1]
                 step_logits = self.lm_head(self.final_norm(h_j))
-                sampled = _sample_from_logits(
-                    step_logits, temperature=temperature, top_k=top_k, top_p=top_p
-                ).squeeze(-1)
-                for b in range(bsz):
-                    if j >= finalized_end[b]:
-                        tokens[b, j] = sampled[b]
-                        hiddens[b, j] = h_j[b]
-                        if logits_out is not None:
-                            logits_out[b, j] = step_logits[b]
-                        finalized_end[b] = j + 1
+                tokens[rows, j] = _sample_from_logits(step_logits, temperature, top_k, top_p).squeeze(-1)
+                hiddens[rows, j] = h_j
+                if logits_out is not None:
+                    logits_out[rows, j] = step_logits
+
+        def _complete(verified, counts, hidden, logits, offset):
+            # One batched transfer for dispatch and statistics. The tokens,
+            # logits and hiddens stay on-device, including all accepted rows.
+            accepted = counts.tolist()
+            state.mtp_accepted_tokens += sum(accepted)
+            span = slice(offset, offset + verified.size(1))
+            tokens[:, span] = verified
+            hiddens[:, span] = hidden
+            if logits_out is not None:
+                logits_out[:, span] = logits
+            if not offset and not any(accepted) and self.mtp_drafter.num_h0_steps:
+                local_kv.truncate(R + w)
+                if early_kv is not None:
+                    if w:
+                        early_kv.truncate(w)
+                    else:
+                        early_kv.rewind()
+                _continue_from_h0_mtp2()
+                return
+            pending = {}
+            for row, count in enumerate(accepted):
+                start = offset + count + 1
+                if start < C:
+                    pending.setdefault(start, []).append(row)
+            for start, group in pending.items():
+                rows = None if len(group) == bsz else torch.tensor(group, device=device)
+                _finish_sequential(start, rows)
 
         def _continue_from_h0_mtp2() -> None:
             nonlocal local_kv, early_kv
@@ -1687,23 +1782,7 @@ class RecGenModel(nn.Module):
             verified, accepted_counts = _verify_speculative_drafts(
                 y_draft, ver_logits, q_probs, temperature=temperature, top_k=top_k, top_p=top_p
             )
-            state.mtp_accepted_tokens += sum(accepted_counts)
-
-            for b, a in enumerate(accepted_counts):
-                n_final = min(a + 1, C - 1)
-                tokens[b, 1 : 1 + n_final] = verified[b, :n_final]
-                hiddens[b, 1 : 1 + n_final] = ver_out[b, :n_final]
-                if logits_out is not None:
-                    logits_out[b, 1 : 1 + n_final] = ver_logits[b, :n_final]
-                finalized_end[b] = 1 + n_final
-
-            a_min = min(accepted_counts)
-            start_j = a_min + 2
-            if start_j < C:
-                local_kv.truncate(R + w + 1 + a_min)
-                if early_kv is not None:
-                    early_kv.truncate(w + 1 + a_min)
-                _finish_sequential(start_j)
+            _complete(verified, accepted_counts, ver_out, ver_logits, 1)
 
         if strategy == "h0_mtp2":
             if w > 0:
@@ -1733,8 +1812,6 @@ class RecGenModel(nn.Module):
             hiddens[:, 0] = h0_raw
             if logits_out is not None:
                 logits_out[:, 0] = logits0
-            for b in range(bsz):
-                finalized_end[b] = 1
             _continue_from_h0_mtp2()
         else:
             # strategy == "boundary_mtp3": draft [y_0..y_{K_bnd-1}] from boundary before running dec1.
@@ -1793,33 +1870,11 @@ class RecGenModel(nn.Module):
             verified, accepted_counts = _verify_speculative_drafts(
                 y_draft, target_logits, q_probs, temperature=temperature, top_k=top_k, top_p=top_p
             )
-            state.mtp_accepted_tokens += sum(accepted_counts)
+            _complete(verified, accepted_counts, target_h, target_logits, 0)
 
-            for b, a in enumerate(accepted_counts):
-                n_final = min(a + 1, C)
-                tokens[b, :n_final] = verified[b, :n_final]
-                hiddens[b, :n_final] = target_h[b, :n_final]
-                if logits_out is not None:
-                    logits_out[b, :n_final] = target_logits[b, :n_final]
-                finalized_end[b] = n_final
-
-            a_max = max(accepted_counts)
-            a_min = min(accepted_counts)
-            if a_max == 0 and self.mtp_drafter.num_h0_steps > 0:
-                # Automatic fallback to h0_mtp2 on y_0 rejection.
-                local_kv.truncate(R + w)
-                if early_kv is not None:
-                    early_kv.truncate(w)
-                _continue_from_h0_mtp2()
-            elif a_min + 1 < C:
-                local_kv.truncate(R + w + a_min)
-                if early_kv is not None:
-                    early_kv.truncate(w + a_min)
-                _finish_sequential(a_min + 1)
-
-        local_kv.reset()
+        local_kv.rewind()
         if early_kv is not None:
-            early_kv.reset()
+            early_kv.rewind()
         state.kv_cache.clear_local_bytes()
 
         bottleneck_recon = hiddens if need_hiddens else None
@@ -1847,8 +1902,9 @@ class RecGenModel(nn.Module):
         top_k_opt = top_k if (top_k is not None and top_k > 0) else None
         top_p_opt = top_p if (top_p is not None and 0.0 < top_p < 1.0) else None
 
-        if prefix is not None:
+        if prefix is not None or state.recall_tokens is not None:
             tokens, logits, bottleneck_recon = self._top_down_meta_block_generate(
+                state=state,
                 top_state=state.current_top_state,
                 kv_cache=state.kv_cache,
                 known_prefix_tokens=prefix,
@@ -1872,6 +1928,198 @@ class RecGenModel(nn.Module):
         self._commit_meta_block_recgen(state, tokens, bottleneck_recon)
         return tokens, logits, bottleneck_recon
 
+    def _check_block_speculation(self, state: RecGenGenerationState) -> None:
+        if state.mode != "recgen" or self.num_levels != 1 or not self.config.grounded_l1_recgen:
+            raise ValueError("block speculation requires grounded L=1 RecGen")
+        if state.trailing_tokens.size(1) or state.recall_tokens is not None:
+            raise ValueError("block speculation requires a clean block boundary")
+
+    def _path_logits(self, state, paths):
+        # Flatten paths onto the batch dimension: each leaf has a separate
+        # causal context, so siblings cannot leak into one another.
+        b, width, c = paths.shape
+        def expand(x):
+            return x.repeat_interleave(width, dim=0) if width > 1 else x
+
+        taps = state.last_top_taps
+        overlap = state.last_committed_tokens
+        h = self._decode_token_level_teacher_forced(
+            expand(state.current_top_state)[:, None], paths.reshape(b * width, c),
+            initial_overlap_tokens=expand(overlap) if overlap is not None else None,
+            cond_taps=[expand(t)[:, None] for t in taps] if taps is not None else None,
+        )
+        return self.lm_head(self.final_norm(h)).reshape(b, width, c, -1)
+
+    def _sample_paths(self, state, paths, logits, temperature, top_k, top_p):
+        """Draw from the target conditional, never from a best-of-N distribution.
+
+        Deterministic proposals (including suffix matches) need no proposal
+        probabilities. A missing edge only invalidates logits *after* that
+        token. Refresh just the affected rows, retaining the sampled prefix.
+        """
+        b, width, c = paths.shape
+        rows = torch.arange(b, device=paths.device)
+        def refresh(active, j):
+            taps = state.last_top_taps
+            overlap = state.last_committed_tokens
+            h = self._decode_token_level_teacher_forced(
+                state.current_top_state[active, None], output[active],
+                initial_overlap_tokens=overlap[active] if overlap is not None else None,
+                cond_taps=[t[active, None] for t in taps] if taps is not None else None,
+            )
+            return self.lm_head(self.final_norm(h[:, j]))
+
+        if temperature <= 0:
+            targets = logits.argmax(-1)
+            depth = (paths == targets).cumprod(-1).sum(-1)
+            branch = depth.argmax(-1)
+            output = targets[rows, branch]
+            ends = (depth.amax(-1) + 1).clamp_max(c).tolist()
+            for j in range(min(ends), c):
+                active = torch.tensor([i for i, end in enumerate(ends) if end <= j], device=paths.device)
+                output[active, j] = refresh(active, j).argmax(-1)
+            return output
+
+        # Draw once per position in the same row order as plain sampling,
+        # including after a miss. Never condition a draw on future samples.
+        alive = torch.ones((b, width), device=paths.device, dtype=torch.bool)
+        output = torch.zeros_like(paths[:, 0])
+        for j in range(c):
+            branch = alive.long().argmax(-1)
+            step = logits[rows, branch, j]
+            if j:
+                active = rows[~alive.any(-1)]
+                if active.numel():
+                    step[active] = refresh(active, j)
+            sample = _sample_from_logits(step, temperature, top_k, top_p)
+            output[:, j] = sample[:, 0]
+            alive &= paths[:, :, j] == sample
+        return output
+
+    @torch.no_grad()
+    def decode_meta_block_recgen_tree(
+        self, state: RecGenGenerationState, paths: torch.Tensor, *,
+        temperature: float = 0., top_k: int | None = None, top_p: float | None = None,
+    ) -> torch.Tensor:
+        """Verify (batch, leaves, C) candidate paths in one parallel G pass."""
+        self._check_block_speculation(state)
+        if (paths.ndim != 3 or not paths.size(1) or paths.size(0) != state.current_top_state.size(0)
+                or paths.size(2) != self.meta_block_size):
+            raise ValueError("paths must have shape (batch, leaves, C)")
+        tokens = self._sample_paths(state, paths, self._path_logits(state, paths), temperature, top_k, top_p)
+        self._commit_meta_block_recgen(state, tokens, None)
+        return tokens
+
+    @torch.no_grad()
+    def decode_meta_block_recgen_lookahead(
+        self, state: RecGenGenerationState, drafts: torch.Tensor, *,
+        confidence: float | torch.Tensor, threshold: float = 0.60,
+        temperature: float = 0., top_k: int | None = None, top_p: float | None = None,
+    ) -> torch.Tensor:
+        """Commit C tokens below the confidence gate, otherwise exactly 2*C.
+
+        Confidence is a joint first-block survival probability per row. Both
+        blocks share a single speculative F pass and a single G verification.
+        """
+        self._check_block_speculation(state)
+        c = self.meta_block_size
+        if drafts.shape != (state.current_top_state.size(0), 2 * c):
+            raise ValueError("expected two complete draft blocks")
+        sampling = dict(temperature=temperature, top_k=top_k, top_p=top_p)
+        if not bool((torch.as_tensor(confidence) >= threshold).all()):
+            return self.decode_meta_block_recgen_tree(state, drafts[:, None, :c], **sampling)
+        cache = state.kv_cache.encoder_caches[0]
+        if not isinstance(cache, StackKVCache) or any(
+            isinstance(layer, QuantizedSparseLayerKVCache) for layer in cache.layers
+        ):
+            raise ValueError("lookahead requires rollback-capable dense KV")
+        for layer in cache.layers:
+            layer.reserve_rollback()
+        before = cache.seq_len
+        # No state is committed until the target verifies the proposed prefix.
+        keep = 0
+        try:
+            tentative, taps = self._step_top_encoder(
+                self.chunkers[0](self.enc_embed(drafts)), kv_cache=state.kv_cache,
+                state_counter=state, return_taps=True,
+            )
+            cond = torch.stack((state.current_top_state, tentative[:, 0]), dim=1)
+            joint_taps = None
+            if taps is not None:
+                joint_taps = [torch.stack((prev, t[:, 0]), 1) for prev, t in zip(state.last_top_taps, taps)]
+            h = self._decode_token_level_teacher_forced(
+                cond, drafts, initial_overlap_tokens=state.last_committed_tokens, cond_taps=joint_taps
+            )
+            logits = self.lm_head(self.final_norm(h))
+            first = self._sample_paths(state, drafts[:, None, :c], logits[:, None, :c], **sampling)
+            if torch.equal(first, drafts[:, :c]):
+                w = self.config.decoder_overlap_tokens
+                next_state = replace(
+                    state, current_top_state=tentative[:, 0],
+                    last_top_taps=[t[:, 0] for t in taps] if taps is not None else None,
+                    last_committed_tokens=first[:, -w:] if w else None,
+                )
+                second = self._sample_paths(next_state, drafts[:, None, c:], logits[:, None, c:], **sampling)
+                keep = 2 if torch.equal(second, drafts[:, c:]) else 1
+        finally:
+            cache.truncate(before + keep)
+
+        if not keep:
+            self._commit_meta_block_recgen(state, first, None)
+            second = self.decode_meta_block_recgen_tree(state, drafts[:, None, c:], **sampling)
+        else:
+            committed = drafts[:, :keep * c]
+            state.current_top_state = tentative[:, keep - 1]
+            state.last_top_taps = [t[:, keep - 1] for t in taps] if taps is not None else None
+            state.last_boundary_token = committed[:, -1].clone()
+            if w:
+                state.last_committed_tokens = committed[:, -w:].clone()
+            state.total_tokens_seen += keep * c
+            state.meta_blocks_decoded += keep
+            state.recgen_updates += keep
+            state.archive_block(committed)
+            if keep == 1:
+                self._commit_meta_block_recgen(state, second, None)
+        return torch.cat((first, second), 1)
+
+    @torch.no_grad()
+    def decode_meta_block_recgen_suffix(
+        self, state: RecGenGenerationState, *, temperature: float = 0.,
+        top_k: int | None = None, top_p: float | None = None, tree_width: int = 3,
+    ) -> torch.Tensor:
+        """Host suffix cascade: two blocks on strong hits, one tree otherwise."""
+        self._check_block_speculation(state)
+        if not state.memory_stores or tree_width < 1:
+            raise ValueError("suffix drafting requires archive=True and positive tree_width")
+        c = self.meta_block_size
+        device = state.current_top_state.device
+        sampling = dict(temperature=temperature, top_k=top_k, top_p=top_p)
+        hits = [store.suffix_draft(2 * c) for store in state.memory_stores]
+        if all(size >= 6 for _, size in hits):
+            drafts = torch.tensor([tokens for tokens, _ in hits], device=device)
+            return self.decode_meta_block_recgen_lookahead(state, drafts, confidence=1., **sampling)
+
+        hits = [store.suffix_draft(c) for store in state.memory_stores]
+        if all(size for _, size in hits):
+            paths = torch.tensor([tokens for tokens, _ in hits], device=device)[:, None]
+        elif self.mtp_drafter is not None:
+            # Boundary heads supply alternative first edges and a common
+            # greedy continuation. The last token is always a target bonus.
+            last = state.last_boundary_token
+            emb = self.dec_embed(last) if last is not None else None
+            h = self.mtp_drafter.draft_from_boundary(state.current_top_state, emb)
+            scores = self.lm_head(h)
+            width = min(tree_width, scores.size(-1))
+            paths = torch.zeros((len(hits), width, c), dtype=torch.long, device=device)
+            paths[:, :, :h.size(1)] = scores.argmax(-1)[:, None]
+            paths[:, :, 0] = scores[:, 0].topk(width).indices
+            for row, (tokens, size) in enumerate(hits):
+                if size:
+                    paths[row, 0] = torch.tensor(tokens, device=device)
+        else:
+            return self.decode_meta_block_recgen(state, return_logits=False, **sampling)[0]
+        return self.decode_meta_block_recgen_tree(state, paths, **sampling)
+
     @torch.no_grad()
     def decode_meta_block_recgen(
         self,
@@ -1894,6 +2142,7 @@ class RecGenModel(nn.Module):
 
         prefix = state.trailing_tokens if state.trailing_tokens.shape[1] > 0 else None
         tokens, logits, bottleneck_recon = self._top_down_meta_block_generate(
+            state=state,
             top_state=state.current_top_state,
             kv_cache=state.kv_cache,
             known_prefix_tokens=prefix,
@@ -1933,6 +2182,7 @@ class RecGenModel(nn.Module):
 
         prefix = state.trailing_tokens if state.trailing_tokens.shape[1] > 0 else None
         tokens, logits, bottleneck_recon = self._top_down_meta_block_generate(
+            state=state,
             top_state=state.current_top_state,
             kv_cache=state.kv_cache,
             known_prefix_tokens=prefix,
@@ -2001,27 +2251,14 @@ class RecGenModel(nn.Module):
         """Mask post-EOS tokens per row, truncate when all rows finish, return (part, finished, hit_stop)."""
         if eos_token_id is None or new_part.shape[1] == 0:
             return new_part, finished, False
-        bsz, width = new_part.shape
-        out = new_part.clone()
-        new_finished = finished.clone()
-        last_needed = 0
-        for row in range(bsz):
-            if new_finished[row]:
-                out[row, :] = eos_token_id
-                continue
-            eos_pos = (out[row] == eos_token_id).nonzero(as_tuple=False)
-            if eos_pos.numel() > 0:
-                first_eos = int(eos_pos[0].item())
-                if first_eos + 1 < width:
-                    out[row, first_eos + 1 :] = eos_token_id
-                new_finished[row] = True
-                last_needed = max(last_needed, first_eos + 1)
-            else:
-                last_needed = width
-        if new_finished.all():
-            out = out[:, : max(1, last_needed)]
-            return out, new_finished, True
-        return out, new_finished, False
+        width = new_part.shape[1]
+        hits = (new_part == eos_token_id) | finished[:, None]
+        after = hits.cumsum(dim=1) > 0
+        out = new_part.masked_fill(after, eos_token_id)
+        done = after[:, -1]
+        # One scalar for both the Python stop signal and the variable width.
+        needed = (~after).sum(dim=1).amax().item() + 1
+        return out[:, :needed], done, needed <= width
 
     @torch.no_grad()
     def _stream_from_state(
@@ -2077,7 +2314,7 @@ class RecGenModel(nn.Module):
         while produced < max_new_tokens:
             prefix = state.trailing_tokens if state.trailing_tokens.shape[1] > 0 else None
             skip_prompt_prefix = int(prefix.shape[1]) if prefix is not None else 0
-            if mtp_strategy is not None and prefix is None:
+            if mtp_strategy is not None and prefix is None and state.recall_tokens is None:
                 blk_tokens, _, bottleneck_recon = self._top_down_meta_block_generate_mtp(
                     state=state,
                     temperature=temperature,
@@ -2088,6 +2325,7 @@ class RecGenModel(nn.Module):
                 )
             else:
                 blk_tokens, _, bottleneck_recon = self._top_down_meta_block_generate(
+                    state=state,
                     top_state=state.current_top_state,
                     kv_cache=state.kv_cache,
                     known_prefix_tokens=prefix,

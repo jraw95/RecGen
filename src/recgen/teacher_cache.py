@@ -20,6 +20,100 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION_V3 = 3
+SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3)
+
+
+def pack_18bit_ids(ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Pack non-negative token IDs in [0, 262143] losslessly into uint16 low + 2-bit packed high bytes.
+
+    Prevents uint16 overflow for large vocabularies such as Nanbeige4.3-3B (V=166,144) and
+    Qwen3.5/Qwen4 (V=248,320) while reducing disk footprint by 43.75% vs int32 (2.25 vs 4 B/id).
+    """
+    arr = np.asarray(ids, dtype=np.int64)
+    if arr.ndim < 1:
+        raise ValueError(f"pack_18bit_ids expects at least 1D array, got shape {arr.shape}")
+    if arr.size > 0 and (int(arr.min()) < 0 or int(arr.max()) >= (1 << 18)):
+        raise ValueError(
+            f"Token IDs out of 18-bit range [0, 262143]: min={int(arr.min())}, max={int(arr.max())}"
+        )
+    low = (arr & 0xFFFF).astype("<u2", copy=False)
+    hi = ((arr >> 16) & 0x3).astype(np.uint8, copy=False)
+    k = arr.shape[-1]
+    pad = (-k) % 4
+    if pad:
+        pad_width = [(0, 0)] * (hi.ndim - 1) + [(0, pad)]
+        hi = np.pad(hi, pad_width, mode="constant", constant_values=0)
+    packed_hi = (
+        hi[..., 0::4]
+        | (hi[..., 1::4] << 2)
+        | (hi[..., 2::4] << 4)
+        | (hi[..., 3::4] << 6)
+    ).astype(np.uint8, copy=False)
+    return low, packed_hi
+
+
+def unpack_18bit_ids(low: np.ndarray, packed_hi: np.ndarray) -> np.ndarray:
+    """Losslessly unpack (uint16 low, 2-bit packed high bytes) back to int32 token IDs."""
+    low_arr = np.asarray(low, dtype=np.uint16)
+    hi_arr = np.asarray(packed_hi, dtype=np.uint8)
+    k = low_arr.shape[-1]
+    expected_hi_k = (k + 3) // 4
+    if hi_arr.shape[:-1] != low_arr.shape[:-1] or hi_arr.shape[-1] != expected_hi_k:
+        raise ValueError(
+            f"18-bit unpack shape mismatch: low={low_arr.shape}, packed_hi={hi_arr.shape} "
+            f"(expected trailing dim {expected_hi_k})"
+        )
+    hi_unpacked = np.stack(
+        (
+            hi_arr & 0x3,
+            (hi_arr >> 2) & 0x3,
+            (hi_arr >> 4) & 0x3,
+            (hi_arr >> 6) & 0x3,
+        ),
+        axis=-1,
+    ).reshape(*hi_arr.shape[:-1], expected_hi_k * 4)[..., :k]
+    return low_arr.astype(np.int32) | (hi_unpacked.astype(np.int32) << 16)
+
+
+def resolve_int8_group_size(hidden_size: int, preferred: int = 64) -> int:
+    """Pick the largest group size <= preferred that evenly divides hidden_size."""
+    g = min(max(1, int(preferred)), int(hidden_size))
+    while g > 1 and (hidden_size % g) != 0:
+        g -= 1
+    return g
+
+
+def pack_int8_groupwise(x: torch.Tensor, group_size: int = 64) -> tuple[np.ndarray, np.ndarray]:
+    """Symmetric per-group int8 quantization with fp16 scales (cos > 0.9999, ~1.94x smaller than bf16)."""
+    d = int(x.shape[-1])
+    if group_size <= 0 or d % group_size != 0:
+        raise ValueError(f"hidden_size={d} must be divisible by group_size={group_size}")
+    n_groups = d // group_size
+    xf = x.detach().float().reshape(*x.shape[:-1], n_groups, group_size)
+    max_abs = xf.abs().amax(dim=-1, keepdim=True)
+    scales = (max_abs / 127.0).clamp(min=1e-8)
+    scales_fp16 = scales.to(torch.float16)
+    # Quantize against the stored FP16 scale so dequantization has zero scale-rounding drift.
+    q = torch.round(xf / scales_fp16.float().clamp(min=1e-8)).clamp(-127.0, 127.0).to(torch.int8)
+    q_np = q.reshape(*x.shape).contiguous().cpu().numpy().astype("<i1", copy=False)
+    s_np = scales_fp16.squeeze(-1).contiguous().cpu().numpy().astype("<f2", copy=False)
+    return q_np, s_np
+
+
+def unpack_int8_groupwise(
+    q: np.ndarray,
+    scales: np.ndarray,
+    group_size: int = 64,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Dequantize per-group int8 + fp16 scales back to `dtype` (default bfloat16)."""
+    q_t = torch.from_numpy(np.asarray(q, dtype=np.int8).copy())
+    s_t = torch.from_numpy(np.asarray(scales, dtype=np.float16).copy()).float()
+    d = int(q_t.shape[-1])
+    n_groups = d // group_size
+    out = (q_t.float().reshape(*q_t.shape[:-1], n_groups, group_size) * s_t.unsqueeze(-1)).reshape(*q_t.shape)
+    return out.to(dtype=dtype)
 
 
 @dataclass
@@ -141,11 +235,33 @@ def compute_teacher_topk_and_tail(
     head_mass = topk_lp.exp().sum(dim=-1).clamp(0.0, 1.0)
 
     if k < vocab:
-        # Exact complement logsumexp over non-top-K indices in centered coordinates (zero cancellation).
-        z_masked = z.clone()
-        z_masked.scatter_(-1, topk_idx, float("-inf"))
-        lse_tail = torch.logsumexp(z_masked, dim=-1)
-        log_tail = lse_tail - lse.squeeze(-1)
+        # O(K) exact tail log-mass via log1mexp on normal rows; masked logsumexp fallback ONLY on
+        # ultra-confident rows (lse_top > -1e-3) so zero-cancellation holds across arbitrary logits.
+        lse_top = torch.logsumexp(topk_lp, dim=-1)
+        x_c = lse_top.clamp(max=0.0)
+        ln2 = 0.6931471805599453
+        use_expm1 = x_c > -ln2
+        b_small = torch.log1p(-torch.where(use_expm1, torch.zeros_like(x_c), x_c).exp())
+        neg_expm1 = -torch.expm1(torch.where(use_expm1, x_c, torch.full_like(x_c, -ln2)))
+        b_large = torch.where(
+            neg_expm1 > 0.0,
+            neg_expm1.clamp(min=1e-45).log(),
+            torch.full_like(neg_expm1, float("-inf")),
+        )
+        log_tail = torch.where(use_expm1, b_large, b_small)
+        rare_mask = lse_top > -1e-3
+        if bool(rare_mask.any().item()):
+            flat_z = z.reshape(-1, vocab)
+            flat_idx = topk_idx.reshape(-1, k)
+            flat_lse = lse.reshape(-1)
+            flat_rare = rare_mask.reshape(-1)
+            rare_i = torch.nonzero(flat_rare, as_tuple=False).squeeze(-1)
+            z_sub = flat_z.index_select(0, rare_i).clone()
+            z_sub.scatter_(-1, flat_idx.index_select(0, rare_i), float("-inf"))
+            lt_sub = torch.logsumexp(z_sub, dim=-1) - flat_lse.index_select(0, rare_i)
+            log_tail = log_tail.reshape(-1).clone()
+            log_tail.index_copy_(0, rare_i, lt_sub)
+            log_tail = log_tail.reshape(logits.shape[:-1])
     else:
         log_tail = torch.full(logits.shape[:-1], float("-inf"), device=logits.device, dtype=torch.float32)
 
@@ -318,8 +434,18 @@ def build_teacher_cache(
     device: torch.device | str = "cuda:0",
     teacher_id: str | None = None,
     log_every: int = 50,
+    schema_version: int = CACHE_SCHEMA_VERSION,
+    topk_logprobs_dtype: str = "fp16",
+    boundary_dtype: str = "bf16",
+    boundary_group_size: int = 64,
 ) -> dict[str, Any]:
     """Run one batched teacher prepass over a pre-tokenized int32 corpus to create offline KD + boundary targets.
+
+    Schema versions:
+      - schema_version=2 (default): int32 topk_ids, fp16 topk_logprobs, fp32 log_tail, bf16 boundary_hiddens.
+      - schema_version=3 (compact): lossless 18-bit split topk_ids (uint16 low + 2-bit packed high for V<=262,144;
+        auto int32 fallback for larger V), fp16 or fp8_e4m3fn topk_logprobs, fp32 log_tail, and bf16 or
+        per-group int8 (int8_g64) boundary_hiddens (~1.9-2.5x smaller on disk with near-zero loss).
 
     Atomic & immutable publication guarantees:
       - Rejects aliasing `cache_dir == corpus_dir` or any non-empty existing `cache_dir`.
@@ -330,6 +456,20 @@ def build_teacher_cache(
       - For `VanillaCausalLM` teachers, calls the inner backbone directly without projecting full (B, T, V) logits.
     """
     # 1. Validate scalar parameters BEFORE touching the filesystem.
+    if int(schema_version) not in (CACHE_SCHEMA_VERSION, CACHE_SCHEMA_VERSION_V3):
+        raise ValueError(
+            f"schema_version must be {CACHE_SCHEMA_VERSION} or {CACHE_SCHEMA_VERSION_V3}, got {schema_version}"
+        )
+    if topk_logprobs_dtype not in ("fp16", "fp8_e4m3fn"):
+        raise ValueError(f"topk_logprobs_dtype must be 'fp16' or 'fp8_e4m3fn', got {topk_logprobs_dtype!r}")
+    if boundary_dtype not in ("bf16", "int8_g64"):
+        raise ValueError(f"boundary_dtype must be 'bf16' or 'int8_g64', got {boundary_dtype!r}")
+    if int(schema_version) == CACHE_SCHEMA_VERSION and (
+        topk_logprobs_dtype != "fp16" or boundary_dtype != "bf16"
+    ):
+        raise ValueError(
+            "topk_logprobs_dtype='fp8_e4m3fn' and boundary_dtype='int8_g64' require schema_version=3."
+        )
     if int(top_k) <= 0:
         raise ValueError(f"top_k must be >= 1, got {top_k}")
     if not math.isfinite(temperature) or float(temperature) <= 0.0:
@@ -415,10 +555,20 @@ def build_teacher_cache(
             f"min={int(src_ids.min())}, max={int(src_ids.max())}"
         )
 
+    use_v3 = int(schema_version) == CACHE_SCHEMA_VERSION_V3
+    use_u18_ids = use_v3 and vocab_size <= (1 << 18)
+    topk_ids_encoding = "u18" if use_u18_ids else "int32"
+    k_hi_bytes = (k_eff + 3) // 4
+    use_fp8_lp = use_v3 and topk_logprobs_dtype == "fp8_e4m3fn"
+    use_int8_boundary = use_v3 and save_boundary and boundary_dtype == "int8_g64"
+    eff_group_size = resolve_int8_group_size(hidden_size, preferred=boundary_group_size) if use_int8_boundary else 0
+    num_boundary_groups = (hidden_size // eff_group_size) if use_int8_boundary else 0
+
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging.", dir=out_dir.parent))
     hook_handle = None
-    dst_ids = topk_ids_mm = topk_lp_mm = log_tail_mm = boundary_mm = None
+    dst_ids = topk_ids_mm = topk_ids_lo_mm = topk_ids_hi_mm = topk_lp_mm = log_tail_mm = None
+    boundary_mm = boundary_scales_mm = None
 
     try:
         # Copy input_ids reference cleanly into staging dir (explicit little-endian <i4).
@@ -426,25 +576,50 @@ def build_teacher_cache(
         dst_ids[:] = src_ids[:]
         dst_ids.flush()
 
-        topk_ids_mm = np.memmap(
-            stage_dir / "topk_ids.int32", dtype="<i4", mode="w+", shape=(num_seqs, t_aligned, k_eff)
-        )
-        topk_lp_mm = np.memmap(
-            stage_dir / "topk_logprobs.fp16", dtype="<f2", mode="w+", shape=(num_seqs, t_aligned, k_eff)
-        )
+        if use_u18_ids:
+            topk_ids_lo_mm = np.memmap(
+                stage_dir / "topk_ids_low.u16", dtype="<u2", mode="w+", shape=(num_seqs, t_aligned, k_eff)
+            )
+            topk_ids_hi_mm = np.memmap(
+                stage_dir / "topk_ids_hi2.u8", dtype="u1", mode="w+", shape=(num_seqs, t_aligned, k_hi_bytes)
+            )
+        else:
+            topk_ids_mm = np.memmap(
+                stage_dir / "topk_ids.int32", dtype="<i4", mode="w+", shape=(num_seqs, t_aligned, k_eff)
+            )
+
+        if use_fp8_lp:
+            topk_lp_mm = np.memmap(
+                stage_dir / "topk_logprobs.fp8", dtype="u1", mode="w+", shape=(num_seqs, t_aligned, k_eff)
+            )
+        else:
+            topk_lp_mm = np.memmap(
+                stage_dir / "topk_logprobs.fp16", dtype="<f2", mode="w+", shape=(num_seqs, t_aligned, k_eff)
+            )
         log_tail_mm = np.memmap(
             stage_dir / "log_tail.fp32", dtype="<f4", mode="w+", shape=(num_seqs, t_aligned)
         )
-        boundary_mm = (
-            np.memmap(
-                stage_dir / "boundary_hiddens.bf16",
-                dtype="<u2",
-                mode="w+",
-                shape=(num_seqs, num_blocks, hidden_size),
-            )
-            if save_boundary
-            else None
-        )
+        if save_boundary:
+            if use_int8_boundary:
+                boundary_mm = np.memmap(
+                    stage_dir / "boundary_hiddens.i8",
+                    dtype="<i1",
+                    mode="w+",
+                    shape=(num_seqs, num_blocks, hidden_size),
+                )
+                boundary_scales_mm = np.memmap(
+                    stage_dir / "boundary_scales.fp16",
+                    dtype="<f2",
+                    mode="w+",
+                    shape=(num_seqs, num_blocks, num_boundary_groups),
+                )
+            else:
+                boundary_mm = np.memmap(
+                    stage_dir / "boundary_hiddens.bf16",
+                    dtype="<u2",
+                    mode="w+",
+                    shape=(num_seqs, num_blocks, hidden_size),
+                )
 
         captured_boundary: list[torch.Tensor] = []
         if save_boundary:
@@ -496,16 +671,22 @@ def build_teacher_cache(
                 if len(boundary_rms_samples) < 32:
                     b_rms = b_h.float().pow(2).mean(dim=-1).sqrt().cpu().numpy().reshape(-1)
                     boundary_rms_samples.append(b_rms)
-                b_bf16_u16 = (
-                    b_h.to(torch.bfloat16).contiguous().cpu().view(torch.uint16).numpy().astype("<u2", copy=False)
-                )
-                boundary_mm[start:end] = b_bf16_u16
+                if use_int8_boundary:
+                    assert boundary_scales_mm is not None
+                    q_np, s_np = pack_int8_groupwise(b_h, group_size=eff_group_size)
+                    boundary_mm[start:end] = q_np
+                    boundary_scales_mm[start:end] = s_np
+                else:
+                    b_bf16_u16 = (
+                        b_h.to(torch.bfloat16).contiguous().cpu().view(torch.uint16).numpy().astype("<u2", copy=False)
+                    )
+                    boundary_mm[start:end] = b_bf16_u16
 
             # Tiled projection through teacher lm_head so (bsz, T-1, V) is never allocated at once.
             flat_h = final_h.reshape(bsz * t_aligned, hidden_size)
             n_toks = flat_h.shape[0]
             out_ids = np.empty((n_toks, k_eff), dtype="<i4")
-            out_lp = np.empty((n_toks, k_eff), dtype="<f2")
+            out_lp = np.empty((n_toks, k_eff), dtype=("u1" if use_fp8_lp else "<f2"))
             out_tail = np.empty((n_toks,), dtype="<f4")
 
             toks_written = 0
@@ -522,7 +703,20 @@ def build_teacher_cache(
                 if int(tk_i_np.min()) < 0 or int(tk_i_np.max()) >= vocab_size:
                     raise ValueError("Generated top-K IDs out of vocabulary range.")
                 out_ids[ts:te] = tk_i_np
-                out_lp[ts:te] = tk_lp.cpu().numpy().astype("<f2", copy=False)
+                if use_fp8_lp:
+                    # Clamp to finite e4m3fn range [-448, 0] BEFORE cast because -inf casts to NaN in e4m3fn.
+                    lp_u8 = (
+                        tk_lp.float()
+                        .clamp(min=-448.0, max=0.0)
+                        .to(torch.float8_e4m3fn)
+                        .contiguous()
+                        .cpu()
+                        .view(torch.uint8)
+                        .numpy()
+                    )
+                    out_lp[ts:te] = lp_u8
+                else:
+                    out_lp[ts:te] = tk_lp.cpu().numpy().astype("<f2", copy=False)
                 out_tail[ts:te] = lt.cpu().numpy().astype("<f4", copy=False)
                 toks_written += te - ts
                 if len(head_mass_samples) < 64:
@@ -531,7 +725,15 @@ def build_teacher_cache(
             if toks_written != n_toks:
                 raise RuntimeError(f"Incomplete tile write: {toks_written} != {n_toks}")
 
-            topk_ids_mm[start:end] = out_ids.reshape(bsz, t_aligned, k_eff)
+            ids_3d = out_ids.reshape(bsz, t_aligned, k_eff)
+            if use_u18_ids:
+                assert topk_ids_lo_mm is not None and topk_ids_hi_mm is not None
+                lo_np, hi_np = pack_18bit_ids(ids_3d)
+                topk_ids_lo_mm[start:end] = lo_np
+                topk_ids_hi_mm[start:end] = hi_np
+            else:
+                assert topk_ids_mm is not None
+                topk_ids_mm[start:end] = ids_3d
             topk_lp_mm[start:end] = out_lp.reshape(bsz, t_aligned, k_eff)
             log_tail_mm[start:end] = out_tail.reshape(bsz, t_aligned)
             rows_written += bsz
@@ -549,19 +751,40 @@ def build_teacher_cache(
             raise RuntimeError(f"Incomplete teacher cache build: wrote {rows_written} / {num_seqs} rows.")
 
         # Flush and close all memmaps before computing digests and renaming.
-        for mm_obj in (dst_ids, topk_ids_mm, topk_lp_mm, log_tail_mm, boundary_mm):
+        for mm_obj in (
+            dst_ids,
+            topk_ids_mm,
+            topk_ids_lo_mm,
+            topk_ids_hi_mm,
+            topk_lp_mm,
+            log_tail_mm,
+            boundary_mm,
+            boundary_scales_mm,
+        ):
             if mm_obj is not None:
                 mm_obj.flush()
-        dst_ids = topk_ids_mm = topk_lp_mm = log_tail_mm = boundary_mm = None
+        dst_ids = topk_ids_mm = topk_ids_lo_mm = topk_ids_hi_mm = topk_lp_mm = log_tail_mm = None
+        boundary_mm = boundary_scales_mm = None
 
         array_specs: list[tuple[str, str, list[int]]] = [
             ("input_ids.int32", "<i4", [num_seqs, seq_len]),
-            ("topk_ids.int32", "<i4", [num_seqs, t_aligned, k_eff]),
-            ("topk_logprobs.fp16", "<f2", [num_seqs, t_aligned, k_eff]),
-            ("log_tail.fp32", "<f4", [num_seqs, t_aligned]),
         ]
+        if use_u18_ids:
+            array_specs.append(("topk_ids_low.u16", "<u2", [num_seqs, t_aligned, k_eff]))
+            array_specs.append(("topk_ids_hi2.u8", "u1", [num_seqs, t_aligned, k_hi_bytes]))
+        else:
+            array_specs.append(("topk_ids.int32", "<i4", [num_seqs, t_aligned, k_eff]))
+        if use_fp8_lp:
+            array_specs.append(("topk_logprobs.fp8", "u1", [num_seqs, t_aligned, k_eff]))
+        else:
+            array_specs.append(("topk_logprobs.fp16", "<f2", [num_seqs, t_aligned, k_eff]))
+        array_specs.append(("log_tail.fp32", "<f4", [num_seqs, t_aligned]))
         if save_boundary:
-            array_specs.append(("boundary_hiddens.bf16", "<u2", [num_seqs, num_blocks, hidden_size]))
+            if use_int8_boundary:
+                array_specs.append(("boundary_hiddens.i8", "<i1", [num_seqs, num_blocks, hidden_size]))
+                array_specs.append(("boundary_scales.fp16", "<f2", [num_seqs, num_blocks, num_boundary_groups]))
+            else:
+                array_specs.append(("boundary_hiddens.bf16", "<u2", [num_seqs, num_blocks, hidden_size]))
 
         files_meta: dict[str, dict[str, Any]] = {}
         for fname, dtype_str, shape in array_specs:
@@ -584,7 +807,7 @@ def build_teacher_cache(
         elapsed = time.perf_counter() - t0
 
         meta: dict[str, Any] = {
-            "schema_version": CACHE_SCHEMA_VERSION,
+            "schema_version": int(schema_version),
             "byteorder": "little",
             "teacher_id": teacher_id or str(getattr(getattr(teacher, "config", None), "_name_or_path", "unknown")),
             "corpus_meta": corpus_meta,
@@ -608,6 +831,11 @@ def build_teacher_cache(
             "build_wall_seconds": round(elapsed, 2),
             "build_tok_per_s": round((num_seqs * seq_len) / max(elapsed, 1e-6), 1),
         }
+        if use_v3:
+            meta["topk_ids_encoding"] = topk_ids_encoding
+            meta["topk_logprobs_dtype"] = topk_logprobs_dtype
+            meta["boundary_dtype"] = boundary_dtype if save_boundary else None
+            meta["boundary_group_size"] = eff_group_size if use_int8_boundary else None
         meta_path = stage_dir / "cache_meta.json"
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         _fsync_file(meta_path)
@@ -623,7 +851,7 @@ def build_teacher_cache(
     finally:
         if hook_handle is not None:
             hook_handle.remove()
-        del dst_ids, topk_ids_mm, topk_lp_mm, log_tail_mm, boundary_mm
+        del dst_ids, topk_ids_mm, topk_ids_lo_mm, topk_ids_hi_mm, topk_lp_mm, log_tail_mm, boundary_mm, boundary_scales_mm
         if stage_dir is not None and stage_dir.exists():
             shutil.rmtree(stage_dir, ignore_errors=True)
 
@@ -647,13 +875,14 @@ class CachedTeacherBatchIterator:
         self.meta = json.loads(raw_meta.decode("utf-8"))
 
         schema_version = self.meta.get("schema_version")
-        if schema_version not in (1, CACHE_SCHEMA_VERSION):
+        if schema_version not in SUPPORTED_SCHEMA_VERSIONS:
             raise ValueError(
                 f"Unsupported teacher cache schema_version={schema_version!r} "
-                f"(expected 1 or {CACHE_SCHEMA_VERSION})."
+                f"(expected one of {SUPPORTED_SCHEMA_VERSIONS})."
             )
-        if schema_version == CACHE_SCHEMA_VERSION and self.meta.get("byteorder") != "little":
+        if schema_version >= CACHE_SCHEMA_VERSION and self.meta.get("byteorder") != "little":
             raise ValueError(f"Unsupported cache byteorder={self.meta.get('byteorder')!r}")
+        self.schema_version = int(schema_version)
 
         self.num_sequences = int(self.meta["num_sequences"])
         self.seq_len = int(self.meta["seq_len"])
@@ -726,23 +955,68 @@ class CachedTeacherBatchIterator:
                         raise ValueError(
                             f"Cache file {fname} SHA-256 mismatch: actual={actual_sha} != manifest={finfo['sha256']}"
                         )
-            elif schema_version == CACHE_SCHEMA_VERSION:
-                raise ValueError("Schema v2 teacher cache manifest must include 'files' integrity metadata.")
+            elif schema_version >= CACHE_SCHEMA_VERSION:
+                raise ValueError(
+                    f"Schema v{schema_version} teacher cache manifest must include 'files' integrity metadata."
+                )
             return np.memmap(fpath, dtype=expected_dtype, mode="r", shape=expected_shape)
 
         self._input_ids = _open_validated("input_ids.int32", "<i4", (self.num_sequences, self.seq_len))
-        self._topk_ids = _open_validated("topk_ids.int32", "<i4", (self.num_sequences, t_aligned, self.top_k))
-        self._topk_lp = _open_validated("topk_logprobs.fp16", "<f2", (self.num_sequences, t_aligned, self.top_k))
-        self._log_tail = _open_validated("log_tail.fp32", "<f4", (self.num_sequences, t_aligned))
-        self._boundary = (
-            _open_validated(
-                "boundary_hiddens.bf16",
-                "<u2",
-                (self.num_sequences, self.num_blocks, self.hidden_size),
-            )
-            if self.has_boundary
-            else None
+
+        self._topk_ids_encoding = str(
+            self.meta.get("topk_ids_encoding", "int32") if self.schema_version >= CACHE_SCHEMA_VERSION_V3 else "int32"
         )
+        self._topk_ids: np.memmap | None = None
+        self._topk_ids_lo: np.memmap | None = None
+        self._topk_ids_hi: np.memmap | None = None
+        if self._topk_ids_encoding == "u18":
+            k_hi_bytes = (self.top_k + 3) // 4
+            self._topk_ids_lo = _open_validated("topk_ids_low.u16", "<u2", (self.num_sequences, t_aligned, self.top_k))
+            self._topk_ids_hi = _open_validated("topk_ids_hi2.u8", "u1", (self.num_sequences, t_aligned, k_hi_bytes))
+        elif self._topk_ids_encoding == "int32":
+            self._topk_ids = _open_validated("topk_ids.int32", "<i4", (self.num_sequences, t_aligned, self.top_k))
+        else:
+            raise ValueError(f"Unsupported topk_ids_encoding={self._topk_ids_encoding!r}")
+
+        self._topk_lp_dtype = str(
+            self.meta.get("topk_logprobs_dtype", "fp16") if self.schema_version >= CACHE_SCHEMA_VERSION_V3 else "fp16"
+        )
+        if self._topk_lp_dtype == "fp8_e4m3fn":
+            self._topk_lp = _open_validated("topk_logprobs.fp8", "u1", (self.num_sequences, t_aligned, self.top_k))
+        elif self._topk_lp_dtype == "fp16":
+            self._topk_lp = _open_validated("topk_logprobs.fp16", "<f2", (self.num_sequences, t_aligned, self.top_k))
+        else:
+            raise ValueError(f"Unsupported topk_logprobs_dtype={self._topk_lp_dtype!r}")
+
+        self._log_tail = _open_validated("log_tail.fp32", "<f4", (self.num_sequences, t_aligned))
+
+        self._boundary_dtype = str(
+            self.meta.get("boundary_dtype", "bf16") if self.schema_version >= CACHE_SCHEMA_VERSION_V3 else "bf16"
+        )
+        self._boundary_group_size = int(self.meta.get("boundary_group_size") or 64)
+        self._boundary: np.memmap | None = None
+        self._boundary_scales: np.memmap | None = None
+        if self.has_boundary:
+            if self._boundary_dtype == "int8_g64":
+                if self._boundary_group_size <= 0 or (self.hidden_size % self._boundary_group_size) != 0:
+                    raise ValueError(
+                        f"Invalid boundary_group_size={self._boundary_group_size} for hidden_size={self.hidden_size}"
+                    )
+                n_groups = self.hidden_size // self._boundary_group_size
+                self._boundary = _open_validated(
+                    "boundary_hiddens.i8", "<i1", (self.num_sequences, self.num_blocks, self.hidden_size)
+                )
+                self._boundary_scales = _open_validated(
+                    "boundary_scales.fp16", "<f2", (self.num_sequences, self.num_blocks, n_groups)
+                )
+            elif self._boundary_dtype == "bf16":
+                self._boundary = _open_validated(
+                    "boundary_hiddens.bf16",
+                    "<u2",
+                    (self.num_sequences, self.num_blocks, self.hidden_size),
+                )
+            else:
+                raise ValueError(f"Unsupported boundary_dtype={self._boundary_dtype!r}")
         self._epoch = self.cursor // self.num_sequences
         self._order = self._make_order(self._epoch)
 
@@ -803,14 +1077,35 @@ class CachedTeacherBatchIterator:
         idx_arr = np.asarray(indices, dtype=np.int64)
         # Convert explicit little-endian wire views to native byte order before Torch reinterpretation.
         input_ids = torch.from_numpy(np.asarray(self._input_ids[idx_arr], dtype=np.int64).copy())
-        topk_ids = torch.from_numpy(np.asarray(self._topk_ids[idx_arr], dtype=np.int32).copy())
-        topk_lp = torch.from_numpy(np.asarray(self._topk_lp[idx_arr], dtype=np.float16).copy())
+        if self._topk_ids_encoding == "u18":
+            assert self._topk_ids_lo is not None and self._topk_ids_hi is not None
+            lo_np = np.asarray(self._topk_ids_lo[idx_arr], dtype=np.uint16).copy()
+            hi_np = np.asarray(self._topk_ids_hi[idx_arr], dtype=np.uint8).copy()
+            topk_ids = torch.from_numpy(unpack_18bit_ids(lo_np, hi_np))
+        else:
+            assert self._topk_ids is not None
+            topk_ids = torch.from_numpy(np.asarray(self._topk_ids[idx_arr], dtype=np.int32).copy())
+
+        if self._topk_lp_dtype == "fp8_e4m3fn":
+            lp_u8 = torch.from_numpy(np.asarray(self._topk_lp[idx_arr], dtype=np.uint8).copy())
+            topk_lp = lp_u8.view(torch.float8_e4m3fn).to(torch.float16)
+        else:
+            topk_lp = torch.from_numpy(np.asarray(self._topk_lp[idx_arr], dtype=np.float16).copy())
         log_tail = torch.from_numpy(np.asarray(self._log_tail[idx_arr], dtype=np.float32).copy())
 
         boundary = None
         if self._boundary is not None:
-            b_u16 = torch.from_numpy(np.asarray(self._boundary[idx_arr], dtype=np.uint16).copy())
-            boundary = b_u16.view(torch.bfloat16)
+            if self._boundary_dtype == "int8_g64":
+                assert self._boundary_scales is not None
+                boundary = unpack_int8_groupwise(
+                    self._boundary[idx_arr],
+                    self._boundary_scales[idx_arr],
+                    group_size=self._boundary_group_size,
+                    dtype=torch.bfloat16,
+                )
+            else:
+                b_u16 = torch.from_numpy(np.asarray(self._boundary[idx_arr], dtype=np.uint16).copy())
+                boundary = b_u16.view(torch.bfloat16)
 
         return CachedTeacherBatch(
             input_ids=input_ids,

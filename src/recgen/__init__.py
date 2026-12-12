@@ -1,6 +1,6 @@
 """RecGen hierarchical generation (arXiv:2512.20687)."""
 
-from recgen.cache import HFHybridCacheAdapter, LayerKVCache, RecGenKVCache, StackKVCache
+from recgen.cache import HFHybridCacheAdapter, LayerKVCache, RecGenKVCache, StackKVCache, StaticRecGenKVCache
 from recgen.config import LoRAConfig, RecGenConfig, TransformerBlockConfig
 from recgen.convert import (
     ConversionReport,
@@ -29,6 +29,8 @@ from recgen.model import (
     RecGenOutput,
     VanillaCausalLM,
 )
+from recgen.recall import ExactMemoryStore
+from recgen.sparse_attn import QuantizedSparseLayerKVCache, quest_topk_sparse_attention
 from recgen.teacher_cache import (
     CachedTeacherBatch,
     CachedTeacherBatchIterator,
@@ -58,6 +60,10 @@ __all__ = [
     "RecGenModel",
     "RecGenOutput",
     "StackKVCache",
+    "StaticRecGenKVCache",
+    "ExactMemoryStore",
+    "QuantizedSparseLayerKVCache",
+    "quest_topk_sparse_attention",
     "TransformerBlockConfig",
     "VanillaCausalLM",
     "bootstrap_paired_excess_nll",

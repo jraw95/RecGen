@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 from typing import Literal
 
 import torch
@@ -12,6 +13,7 @@ from torch.utils.checkpoint import checkpoint
 
 from recgen.cache import LayerKVCache, StackKVCache
 from recgen.config import LoRAConfig, TransformerBlockConfig
+from recgen.sparse_attn import QuantizedSparseLayerKVCache, quest_topk_sparse_attention
 
 
 class RMSNorm(nn.Module):
@@ -98,7 +100,17 @@ class RotaryEmbedding(nn.Module):
         offset: int,
         dtype: torch.dtype,
         device: torch.device,
+        position_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if position_ids is not None:
+            if position_ids.ndim not in (1, 2) or position_ids.shape[-1] != seq_len:
+                raise ValueError("position_ids must have shape (T,) or (B, T)")
+            # Compute only requested phases, even for sparse, very large positions.
+            with torch.amp.autocast(device_type=device.type, enabled=False):
+                pos = position_ids.to(device=device, dtype=torch.float32).reshape(-1, 1, seq_len, 1)
+                phase = pos * self.inv_freq.to(device=device, dtype=torch.float32)
+                phase = torch.cat((phase, phase), dim=-1)
+                return phase.cos().to(dtype), phase.sin().to(dtype)
         needed = offset + seq_len
         if needed > self._max_seq_len_cached or self._cos_cached.device != device:
             self._build_cache(needed, device=device)
@@ -199,6 +211,101 @@ class LoRALinear(nn.Module):
         return merged
 
 
+def _split_flash_attention(q, k, v):
+    """Merge independent softmaxes over the history and a causal square slab.
+
+    Only used in inference. The public SDPA API doesn't expose log-normalizers.
+    Return None on backends without a compatible Flash kernel.
+    """
+    past = k.size(2) - q.size(2)
+    if q.device.type not in ("cpu", "cuda") or past <= 0:
+        return None
+    try:
+        if q.is_cuda:
+            flash = torch.ops.aten._scaled_dot_product_flash_attention
+        else:
+            flash = torch.ops.aten._scaled_dot_product_flash_attention_for_cpu
+            groups = q.size(1) // k.size(1)
+            if groups > 1:
+                # The CPU kernel requires matching head counts. Never expand
+                # the long history to query-head width.
+                parts = [_split_flash_attention(q[:, i::groups], k, v) for i in range(groups)]
+                if any(part is None for part in parts):
+                    return None
+                return torch.stack(parts, dim=2).flatten(1, 2)
+        left, log_l = flash(q, k[:, :, :past], v[:, :, :past], 0., False)[:2]
+        right, log_r = flash(q, k[:, :, past:], v[:, :, past:], 0., True)[:2]
+    except (AttributeError, NotImplementedError, RuntimeError) as exc:
+        if isinstance(exc, torch.OutOfMemoryError):
+            raise
+        return None
+    # Some kernels round up the LSE length to a tile boundary.
+    weight = torch.sigmoid(log_r[..., :q.size(2)] - log_l[..., :q.size(2)])
+    return torch.lerp(left.to(weight.dtype), right.to(weight.dtype), weight.unsqueeze(-1)).to(q.dtype)
+
+
+@lru_cache(maxsize=1)
+def _compiled_flex():
+    from torch.nn.attention.flex_attention import flex_attention
+    return torch.compile(flex_attention, dynamic=True)
+
+
+@lru_cache(maxsize=16)
+def _band_mask(n, m, window, device):
+    from torch.nn.attention.flex_attention import BlockMask
+
+    def allowed(b, h, i, j):
+        delta = i + (m - n) - j
+        return (delta >= 0) & (delta < window)
+
+    # Construct only the intersecting tiles, without a dense per-token mask.
+    tile = 128
+    start = torch.arange(0, n, tile, dtype=torch.int32, device=device) + (m - n)
+    first = (start - window + 1).clamp_min(0) // tile
+    last = (start + tile - 1).clamp_max(m - 1) // tile
+    count = (last - first + 1)[None, None]
+    offsets = torch.arange(2 + math.ceil(window / tile), device=device, dtype=torch.int32)
+    indices = (first[:, None] + offsets).clamp_max((m - 1) // tile)[None, None]
+    return BlockMask.from_kv_blocks(
+        count, indices, BLOCK_SIZE=tile, mask_mod=allowed, seq_lengths=(n, m), compute_q_blocks=False
+    )
+
+
+def _continuation_attention(q, k, v, window, dropout):
+    n, m = q.size(2), k.size(2)
+    gqa = q.size(1) != k.size(1)
+    if not dropout and not torch.is_grad_enabled():
+        if window is None or m <= window:
+            out = _split_flash_attention(q, k, v)
+            if out is not None:
+                return out
+        if q.is_cuda:
+            try:
+                mask = _band_mask(n, m, min(window or m, m), q.device)
+                return _compiled_flex()(q, k, v, block_mask=mask, enable_gqa=gqa)
+            except (ImportError, AttributeError, RuntimeError, TypeError, AssertionError) as exc:
+                if isinstance(exc, torch.OutOfMemoryError):
+                    raise
+    # Portable exact fallback, including training with dropout. Limit mask
+    # allocation for large windows and unsupported Flash backends.
+    pieces = []
+    step = max(1, min(n, (1 << 22) // m))
+    for lo in range(0, n, step):
+        hi = min(n, lo + step)
+        end = m - n + hi
+        start = max(0, m - n + lo - window + 1) if window else 0
+        i = torch.arange(m - n + lo, end, device=q.device)[:, None]
+        j = torch.arange(start, end, device=q.device)
+        allowed = j <= i
+        if window is not None:
+            allowed &= j > i - window
+        pieces.append(F.scaled_dot_product_attention(
+            q[:, :, lo:hi], k[:, :, start:end], v[:, :, start:end],
+            attn_mask=allowed, dropout_p=dropout, enable_gqa=gqa,
+        ))
+    return pieces[0] if len(pieces) == 1 else torch.cat(pieces, dim=2)
+
+
 class CausalSelfAttention(nn.Module):
     """Multi-Head / Grouped-Query Causal Self-Attention with optional QK-Norm & KV Cache."""
 
@@ -276,6 +383,9 @@ class CausalSelfAttention(nn.Module):
         layer_cache: LayerKVCache | None = None,
         use_cache: bool = False,
         sliding_window: int | None = None,
+        position_ids: torch.Tensor | None = None,
+        rope_cache: dict | None = None,
+        query_slice: slice | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
         past_len = layer_cache.seq_len if (use_cache and layer_cache is not None) else 0
@@ -299,8 +409,21 @@ class CausalSelfAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        cos, sin = rope.get_cos_sin(seq_len=seq_len, offset=past_len, dtype=q.dtype, device=q.device)
+        key = (past_len, seq_len, q.dtype, q.device)
+        if rope_cache is not None and key in rope_cache:
+            cos, sin = rope_cache[key]
+        else:
+            cos, sin = rope.get_cos_sin(seq_len, past_len, q.dtype, q.device, position_ids)
+            if rope_cache is not None:
+                rope_cache[key] = (cos, sin)
         q, k = apply_rotary_pos_emb(q, k, cos, sin, self.rotary_dim)
+
+        if use_cache and isinstance(layer_cache, QuantizedSparseLayerKVCache):
+            if torch.is_grad_enabled() or sliding_window is not None:
+                raise ValueError("sparse KV requires inference on a global layer")
+            layer_cache.update(k, v)
+            out = quest_topk_sparse_attention(q, layer_cache)
+            return self.o_proj(out.transpose(1, 2).reshape(bsz, seq_len, -1))
 
         if use_cache and layer_cache is not None and sliding_window is not None and seq_len > 1:
             # The first query in a continuation still needs its preceding W-1 keys.
@@ -311,9 +434,9 @@ class CausalSelfAttention(nn.Module):
                 v_full = torch.cat((layer_cache.v[:, :, -keep:], v), dim=2)
             else:
                 k_full, v_full = k, v
-            layer_cache.update(k, v)
+            layer_cache.update(k, v, ordered=False)
         elif use_cache and layer_cache is not None:
-            k_full, v_full = layer_cache.update(k, v)
+            k_full, v_full = layer_cache.update(k, v, ordered=False)
         else:
             k_full, v_full = k, v
 
@@ -333,18 +456,13 @@ class CausalSelfAttention(nn.Module):
                 q, k_full, v_full, attn_mask=None, dropout_p=dropout_p, is_causal=True, enable_gqa=use_gqa
             )
         else:
-            # Multi-token continuation with non-empty past cache: explicit causal mask.
-            q_pos = torch.arange(past_len, past_len + seq_len, device=x.device).unsqueeze(1)
-            end = past_len + seq_len
-            k_pos = torch.arange(end - total_kv_len, end, device=x.device).unsqueeze(0)
-            allowed = k_pos <= q_pos  # bool mask: True = attend
-            if sliding_window is not None:
-                allowed &= (q_pos - k_pos < sliding_window)
-            attn_out = F.scaled_dot_product_attention(
-                q, k_full, v_full, attn_mask=allowed, dropout_p=dropout_p, is_causal=False, enable_gqa=use_gqa
-            )
+            attn_out = _continuation_attention(q, k_full, v_full, sliding_window, dropout_p)
 
-        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, self.num_heads * self.head_dim)
+        # Keep all keys/values and causal attention, but skip discarded rows
+        # before the output projection, residual, MLP and final normalization.
+        if query_slice is not None:
+            attn_out = attn_out[:, :, query_slice]
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, attn_out.size(2), self.num_heads * self.head_dim)
         return self.o_proj(attn_out)
 
 
@@ -409,11 +527,15 @@ class TransformerBlock(nn.Module):
         layer_cache: LayerKVCache | None = None,
         use_cache: bool = False,
         sliding_window: int | None = _UNSET_WINDOW,
+        position_ids: torch.Tensor | None = None,
+        rope_cache: dict | None = None,
+        query_slice: slice | None = None,
     ) -> torch.Tensor:
         win = self.sliding_window if sliding_window == _UNSET_WINDOW else sliding_window
-        h = x + self.self_attn(
+        residual = x if query_slice is None else x[:, query_slice]
+        h = residual + self.self_attn(
             self.input_layernorm(x), rope=rope, layer_cache=layer_cache, use_cache=use_cache,
-            sliding_window=win,
+            sliding_window=win, position_ids=position_ids, rope_cache=rope_cache, query_slice=query_slice,
         )
         return h + self.mlp(self.post_attention_layernorm(h))
 
@@ -520,7 +642,14 @@ class CausalTransformerStack(nn.Module):
         use_cache: bool = False,
         tap_layers: tuple[int, ...] = (),
         return_taps: bool = False,
+        position_ids: torch.Tensor | None = None,
+        query_slice: slice | None = None,
     ) -> tuple:
+        if query_slice is not None and use_cache:
+            raise ValueError("query_slice only applies to uncached output")
+        if position_ids is not None and position_ids.ndim == 2 and position_ids.size(0) not in (1, x.size(0)):
+            raise ValueError("position_ids batch mismatch")
+        rope_cache = {}
         cache = past_kv
         if use_cache and cache is None:
             cache = self.create_cache()
@@ -533,17 +662,20 @@ class CausalTransformerStack(nn.Module):
             layer = self.layers[idx % phys]
             win = self.cfg.window_for_layer(idx)
             layer_cache = cache.layers[idx] if (use_cache and cache is not None) else None
+            trim = query_slice if idx == self.cfg.num_layers - 1 else None
             if self.gradient_checkpointing and self.training and not use_cache:
                 h = checkpoint(
-                    lambda inp, _layer=layer, _win=win: _layer(
-                        inp, self.rope, None, False, sliding_window=_win
+                    lambda inp, _layer=layer, _win=win, _trim=trim: _layer(
+                        inp, self.rope, None, False, sliding_window=_win,
+                        position_ids=position_ids, rope_cache=rope_cache, query_slice=_trim
                     ),
                     h,
                     use_reentrant=False,
                 )
             else:
                 h = layer(
-                    h, rope=self.rope, layer_cache=layer_cache, use_cache=use_cache, sliding_window=win
+                    h, rope=self.rope, layer_cache=layer_cache, use_cache=use_cache, sliding_window=win,
+                    position_ids=position_ids, rope_cache=rope_cache, query_slice=trim,
                 )
             if self.loop_norm is not None and loop_every is not None:
                 if (idx + 1) % loop_every == 0 and (idx + 1) < self.cfg.num_layers:

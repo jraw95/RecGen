@@ -541,10 +541,16 @@ def build_teacher_cache(
     k_eff = min(int(top_k), vocab_size)
     num_blocks = seq_len // int(meta_block_size)
     save_boundary = boundary_layer_idx is not None and num_blocks > 0
-    if boundary_layer_idx is not None and not (0 <= int(boundary_layer_idx) < len(layers)):
+    txt_cfg = getattr(getattr(teacher, "config", None), "text_config", getattr(teacher, "config", None))
+    num_loops = int(getattr(txt_cfg, "num_loops", 1) or 1)
+    num_logical_layers = len(layers) * num_loops
+    if boundary_layer_idx is not None and not (0 <= int(boundary_layer_idx) < num_logical_layers):
         raise ValueError(
-            f"boundary_layer_idx={boundary_layer_idx} out of range for {len(layers)} teacher layers"
+            f"boundary_layer_idx={boundary_layer_idx} out of range for {num_logical_layers} teacher layers "
+            f"({len(layers)} physical x {num_loops} loop(s))"
         )
+    boundary_phys_idx = (int(boundary_layer_idx) % len(layers)) if boundary_layer_idx is not None else 0
+    boundary_loop_idx = (int(boundary_layer_idx) // len(layers)) if boundary_layer_idx is not None else 0
 
     src_ids = np.memmap(src_ids_path, dtype="<i4", mode="r", shape=(num_seqs, seq_len))
 
@@ -635,7 +641,7 @@ def build_teacher_cache(
                 )
                 captured_boundary.append(h.index_select(1, end_indices).detach())
 
-            hook_handle = layers[boundary_layer_idx].register_forward_hook(_boundary_hook)
+            hook_handle = layers[boundary_phys_idx].register_forward_hook(_boundary_hook)
 
         teacher.eval()
         t0 = time.perf_counter()
@@ -666,8 +672,11 @@ def build_teacher_cache(
                 final_h = out.last_hidden_state[:, :-1, :]  # (bsz, T-1, D)
 
             if save_boundary and boundary_mm is not None:
-                assert len(captured_boundary) == 1, "Boundary hook did not fire exactly once"
-                b_h = captured_boundary[0]  # (bsz, num_blocks, D)
+                if boundary_loop_idx >= len(captured_boundary):
+                    raise RuntimeError(
+                        f"Boundary hook captured {len(captured_boundary)} pass(es), need loop {boundary_loop_idx}"
+                    )
+                b_h = captured_boundary[boundary_loop_idx]  # (bsz, num_blocks, D)
                 if len(boundary_rms_samples) < 32:
                     b_rms = b_h.float().pow(2).mean(dim=-1).sqrt().cpu().numpy().reshape(-1)
                     boundary_rms_samples.append(b_rms)

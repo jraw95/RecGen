@@ -281,7 +281,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "including staged unfreezing + on-policy rollout + eval + stripped BF16 export.")
 
     p.add_argument("--optimizer-mode", choices=("adamw", "hybrid_muon"), default="adamw")
-    p.add_argument("--muon-lr", type=float, default=0.02)
+    p.add_argument("--muon-lr", type=float, default=0.015)
+    p.add_argument("--muon-lora-lr", type=float, default=0.001,
+                   help="Muon LR for encoder LoRA adapters (0 keeps LoRA on AdamW; lora_dec_mid always stays on AdamW).")
     p.add_argument("--muon-momentum", type=float, default=0.95)
     p.add_argument("--muon-ns-steps", type=int, default=5)
     p.add_argument("--muon-wd", type=float, default=0.01)
@@ -319,7 +321,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("JSD beta must lie in [0,1]")
     if a.p2b_swa_snapshots < 0 or a.tap_jl_dim <= 0:
         p.error("Expected nonnegative snapshot count and positive tap dimension")
-    if a.muon_lr <= 0 or a.muon_wd < 0 or a.muon_ns_steps < 1 or not 0 <= a.muon_momentum < 1:
+    if a.muon_lr <= 0 or a.muon_lora_lr < 0 or a.muon_wd < 0 or a.muon_ns_steps < 1 or not 0 <= a.muon_momentum < 1:
         p.error("Invalid Muon hyperparameters")
     wsd = a.curriculum_mode == "wsd_12_48_40"
     online = a.teacher_cache_dir is None
@@ -1268,6 +1270,10 @@ def compile_transformer_backbones(m: RecGenModel, teacher: nn.Module) -> int:
     if not hasattr(nn.Module, "compile"):
         return 0
     config = torch._dynamo.config
+    if hasattr(config, "recompile_limit"):
+        config.recompile_limit = max(getattr(config, "recompile_limit", 8), 64)
+    elif hasattr(config, "cache_size_limit"):
+        config.cache_size_limit = max(config.cache_size_limit, 64)
     if hasattr(config, "accumulated_recompile_limit"):
         config.accumulated_recompile_limit = max(getattr(config, "accumulated_recompile_limit", 256), 1024)
     elif hasattr(config, "accumulated_cache_size_limit"):
@@ -1396,9 +1402,16 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
         else:
             group = "bridges"
         wd = a.weight_decay if p.ndim >= 2 else 0.0
-        muon = (getattr(a, "optimizer_mode", "adamw") == "hybrid_muon" and p.ndim == 2
-                and (name.endswith((".lora_a", ".lora_b"))
-                     or name.startswith(("chunkers.", "converters.", "dec_token_adapter."))))
+        muon_lora_lr = float(getattr(a, "muon_lora_lr", 0.001))
+        is_bridge_2d = p.ndim == 2 and name.startswith(("chunkers.", "converters.", "dec_token_adapter."))
+        # Keep temporary decoder MidLoRA strictly on AdamW to avoid pretrained G^(1) shock in P1b.
+        is_enc_lora_2d = (
+            p.ndim == 2
+            and muon_lora_lr > 0.0
+            and group != "lora_dec_mid"
+            and name.endswith((".lora_a", ".lora_b"))
+        )
+        muon = getattr(a, "optimizer_mode", "adamw") == "hybrid_muon" and (is_bridge_2d or is_enc_lora_2d)
         grouped[(group, wd, muon)].append(p)
 
     lr_map = {
@@ -1416,7 +1429,8 @@ def build_optimizer(m: RecGenModel, a: argparse.Namespace) -> tuple[torch.optim.
     muon_groups = []
     for (gname, wd, muon), params in grouped.items():
         if muon:
-            muon_groups.append(dict(name=gname, params=params, peak=a.muon_lr, lr=a.muon_lr,
+            muon_peak = float(getattr(a, "muon_lora_lr", 0.001)) if gname in ("lora", "lora_enc") else a.muon_lr
+            muon_groups.append(dict(name=gname, params=params, peak=muon_peak, lr=muon_peak,
                                     weight_decay=a.muon_wd, muon=True))
             continue
         peak = lr_map[gname]
@@ -2642,6 +2656,7 @@ def _run_training(
             lr_encoder=lrs.get("encoder", 0.0),
             lr_lora=lrs.get("lora", 0.0),
             backbone_frozen=backbone_frozen,
+            peak_vram_gib=round(torch.cuda.max_memory_allocated(device) / (1024 ** 3), 3) if device.type == "cuda" else 0.0,
             **metrics,
             **val_stats,
         )

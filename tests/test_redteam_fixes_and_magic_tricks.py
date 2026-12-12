@@ -92,9 +92,11 @@ class LayerTests(unittest.TestCase):
         self.assertTrue(train._has_eval_mode_effect(nn.BatchNorm1d(4)))
         limit = torch._dynamo.config
         key = "accumulated_recompile_limit" if hasattr(limit, "accumulated_recompile_limit") else "accumulated_cache_size_limit"
-        with patch.object(limit, key, 256), patch.object(nn.Module, "compile") as compile_block:
+        per_fn_key = "recompile_limit" if hasattr(limit, "recompile_limit") else "cache_size_limit"
+        with patch.object(limit, key, 256), patch.object(limit, per_fn_key, 8), patch.object(nn.Module, "compile") as compile_block:
             count = train.compile_transformer_backbones(m, nn.Module())
             self.assertGreaterEqual(getattr(limit, key), 1024)
+            self.assertGreaterEqual(getattr(limit, per_fn_key), 64)
             self.assertEqual(compile_block.call_count, count)
 
     def test_window_attention_contract_and_cpu_norm(self):
@@ -375,9 +377,16 @@ class TrainingTests(unittest.TestCase):
         matrices = {id(p) for g in opt.param_groups if g.get("muon") for p in g["params"]}
         for name, p in m.named_parameters():
             if p.requires_grad:
-                expected = p.ndim == 2 and (name.startswith(("converters.", "chunkers.", "dec_token_adapter."))
-                                           or name.endswith((".lora_a", ".lora_b")))
+                is_dec_mid_lora = name.startswith("decoders.") and name.endswith((".lora_a", ".lora_b"))
+                expected = (
+                    p.ndim == 2
+                    and not is_dec_mid_lora
+                    and (name.startswith(("converters.", "chunkers.", "dec_token_adapter."))
+                         or name.endswith((".lora_a", ".lora_b")))
+                )
                 self.assertEqual(id(p) in matrices, expected, name)
+        lora_enc_groups = [g for g in opt.param_groups if g["name"] == "lora_enc" and g.get("muon")]
+        self.assertTrue(lora_enc_groups and all(g["peak"] == a.muon_lora_lr for g in lora_enc_groups))
         retired = [p for g in opt.param_groups if g["name"] == "lora_dec_mid" for p in g["params"]]
         self.assertTrue(retired)
         x = prepend_bos_tokens(torch.randint(97, (2, 16)), 1)
@@ -388,7 +397,7 @@ class TrainingTests(unittest.TestCase):
                                       topk_kl=7)
             self.assertFalse(result["skipped"])
             if step == schedule.p1b:
-                self.assertTrue(all("momentum_buffer" in opt.state[p] for p in retired))
+                self.assertTrue(all("exp_avg" in opt.state[p] for p in retired))
             if step == schedule.p2:
                 self.assertTrue(all(p not in opt.state for p in retired))
                 self.assertTrue(any(g["name"] == "decoder_mid" for g in opt.adam.param_groups))

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import argparse
 import json
 import sys
@@ -48,6 +49,8 @@ def main() -> None:
                         help="Optional pre-tokenized teacher continuations, int32 rows matching corpus width")
     parser.add_argument("--self-gen-fraction", type=float, default=0.15)
     parser.add_argument("--self-gen-seed", type=int, default=42)
+    parser.add_argument("--r9700-lock", action=argparse.BooleanOptionalAction, default=None,
+                        help="Acquire local R9700 service lock (defaults to True only on ROCm/HIP hosts).")
     args = parser.parse_args()
     taps = tuple(map(int, args.tap_layers.split(","))) if args.cache_all_taps else ()
     compact = args.schema_version == 3 or args.cache_all_taps
@@ -57,7 +60,7 @@ def main() -> None:
 
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(args.teacher_id)
+    tokenizer = AutoTokenizer.from_pretrained(args.teacher_id, trust_remote_code=True)
     corpus_dir = Path(args.corpus_dir)
     if not (corpus_dir / "corpus_meta.json").exists():
         print(f"[corpus] Pre-tokenizing up to {args.max_tokens/1e6:.2f}M tokens into {corpus_dir}...", flush=True)
@@ -78,13 +81,15 @@ def main() -> None:
         print("[done] --corpus-only complete (0 GPU contact).", flush=True)
         return
 
-    with acquire_r9700_lock():
+    use_r9700_lock = (torch.version.hip is not None) if args.r9700_lock is None else bool(args.r9700_lock)
+    lock_ctx = acquire_r9700_lock() if use_r9700_lock else nullcontext()
+    with lock_ctx:
         from transformers import AutoModelForCausalLM
 
         device = torch.device("cuda:0")
         print(f"[load] Loading teacher {args.teacher_id} in BF16 on {device}...", flush=True)
         teacher = AutoModelForCausalLM.from_pretrained(
-            args.teacher_id, dtype=torch.bfloat16, device_map={"": device}
+            args.teacher_id, dtype=torch.bfloat16, device_map={"": device}, trust_remote_code=True
         )
         teacher.eval().requires_grad_(False)
         if args.fp8_teacher:

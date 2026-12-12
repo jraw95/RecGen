@@ -43,14 +43,20 @@ def get_fused_kernel_status() -> dict[str, bool]:
     }}
 
 
-@lru_cache(None)
-def _window_flash():
+def _load_window_flash():
     for package in ("flash_attn_interface", "flash_attn"):
         try:
             return import_module(package).flash_attn_func
         except (ImportError, OSError, AttributeError):
             continue
     return None
+
+
+_WINDOW_FLASH = _load_window_flash()
+
+
+def _window_flash():
+    return _WINDOW_FLASH
 
 
 def _window_attention(q, k, v, window):
@@ -468,6 +474,19 @@ def _compiled_flex():
     return torch.compile(flex_attention, dynamic=True)
 
 
+def _block_mask_supports_compute_q_blocks() -> bool:
+    try:
+        from inspect import signature
+        from torch.nn.attention.flex_attention import BlockMask
+
+        return "compute_q_blocks" in signature(BlockMask.from_kv_blocks).parameters
+    except (ImportError, AttributeError, ValueError, TypeError):
+        return False
+
+
+_BLOCK_MASK_HAS_COMPUTE_Q_BLOCKS = _block_mask_supports_compute_q_blocks()
+
+
 @lru_cache(maxsize=16)
 def _band_mask(n, m, window, device):
     from torch.nn.attention.flex_attention import BlockMask
@@ -484,14 +503,15 @@ def _band_mask(n, m, window, device):
     count = (last - first + 1)[None, None]
     offsets = torch.arange(2 + math.ceil(window / tile), device=device, dtype=torch.int32)
     indices = (first[:, None] + offsets).clamp_max((m - 1) // tile)[None, None]
-    return BlockMask.from_kv_blocks(
-        count, indices, BLOCK_SIZE=tile, mask_mod=allowed, seq_lengths=(n, m), compute_q_blocks=False
-    )
+    kwargs = {"BLOCK_SIZE": tile, "mask_mod": allowed, "seq_lengths": (n, m)}
+    if _BLOCK_MASK_HAS_COMPUTE_Q_BLOCKS:
+        kwargs["compute_q_blocks"] = False
+    return BlockMask.from_kv_blocks(count, indices, **kwargs)
 
 
-def _continuation_attention(q, k, v, window, dropout):
+def _continuation_attention(q, k, v, window, dropout, enable_gqa: bool | None = None):
     n, m = q.size(2), k.size(2)
-    gqa = q.size(1) != k.size(1)
+    gqa = bool(q.size(1) != k.size(1)) if enable_gqa is None else bool(enable_gqa)
     if not dropout and not torch.is_grad_enabled():
         if window is None or m <= window:
             out = _split_flash_attention(q, k, v)
@@ -687,7 +707,9 @@ class CausalSelfAttention(nn.Module):
                     and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16)):
                 attn_out = _window_attention(q, k_full, v_full, sliding_window)
             if attn_out is None:
-                attn_out = _continuation_attention(q, k_full, v_full, sliding_window, dropout_p)
+                attn_out = _continuation_attention(
+                    q, k_full, v_full, sliding_window, dropout_p, enable_gqa=use_gqa
+                )
 
         # Keep all keys/values and causal attention, but skip discarded rows
         # before the output projection, residual, MLP and final normalization.
